@@ -3,6 +3,6 @@
 __pycache__/
 *.py[cod]
 
-# Temporary publish directories created by the report pipeline.
-output/.*.tmp/
-output/.*.backup/
+# Runtime data and generated deliverables.
+data/
+output/

@@ -1,4 +1,0 @@
-统计日期：2026-06-17（北京时间）
-主数据源：https://vip001.net/news-wire
-微博补充源：https://github.com/lxw15337674/weibo-trending-hot-history/blob/master/archives/2026-06-17.md
-口径：当天公开历史源出现过至少一次的唯一标题；非平台官方完整日志。
