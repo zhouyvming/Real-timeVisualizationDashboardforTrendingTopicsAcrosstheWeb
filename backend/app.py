@@ -1,0 +1,497 @@
+import argparse
+import json
+import logging
+import mimetypes
+import re
+import sys
+import threading
+import time
+import webbrowser
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import quote
+
+import pandas as pd
+import uvicorn
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+
+import generate_deliverables as g
+import scheduler
+from . import db as store
+
+
+ROOT = Path(__file__).resolve().parent.parent
+logger = logging.getLogger("dashboard")
+
+
+class MemoryLogHandler(logging.Handler):
+    def __init__(self, maxlen=300):
+        super().__init__()
+        self.records = deque(maxlen=maxlen)
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        try:
+            self.records.append(self.format(record))
+        except Exception:
+            pass
+
+    def lines(self):
+        return list(self.records)
+
+
+LOG_BUFFER = MemoryLogHandler()
+
+
+def setup_logging():
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+    if LOG_BUFFER not in root_logger.handlers:
+        root_logger.addHandler(LOG_BUFFER)
+    if not any(getattr(handler, "_dashboard_stream", False) for handler in root_logger.handlers):
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler._dashboard_stream = True
+        stream_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S"))
+        root_logger.addHandler(stream_handler)
+
+
+def build_realtime_snapshot(rows, errors="", interval=60):
+    items_by_key = {}
+    for row in rows or []:
+        source = row.get("source")
+        title = str(row.get("title") or "").strip()
+        if not title or source not in {"微", "抖"}:
+            continue
+        platform = "微博" if source == "微" else "抖音"
+        heat = int(row.get("heat") or 0)
+        rank = row.get("rank")
+        key = (platform, title)
+        item = {
+            "platform": platform,
+            "title": title,
+            "heat": heat,
+            "rank": int(rank) if isinstance(rank, (int, float)) and rank else None,
+            "label": str(row.get("label") or "无").strip() or "无",
+            "category": g.category_for(title),
+            "link": g.safe_link(row.get("link", "")),
+            "fetched_at": str(row.get("time") or "").replace("时间：", "").strip(),
+        }
+        if key not in items_by_key or heat > items_by_key[key]["heat"]:
+            items_by_key[key] = item
+
+    items = list(items_by_key.values())
+    weibo = sorted(
+        [item for item in items if item["platform"] == "微博"],
+        key=lambda x: (-x["heat"], x["rank"] if isinstance(x["rank"], int) else 999, x["title"]),
+    )
+    douyin = sorted(
+        [item for item in items if item["platform"] == "抖音"],
+        key=lambda x: (-x["heat"], x["title"]),
+    )
+
+    keywords = []
+    try:
+        frame = pd.DataFrame({"标题": [item["title"] for item in items]})
+        keywords = g.keyword_counts(frame, 40)
+    except Exception:
+        keywords = []
+
+    category_map = {}
+    for item in items:
+        entry = category_map.setdefault(item["category"], {"name": item["category"], "weibo": 0, "douyin": 0})
+        entry["weibo" if item["platform"] == "微博" else "douyin"] += 1
+    categories = sorted(category_map.values(), key=lambda x: -(x["weibo"] + x["douyin"]))
+
+    now = g.format_beijing_time()
+    return {
+        "updated_at": now,
+        "last_success_at": now,
+        "interval": interval,
+        "error": errors or "",
+        "items": items,
+        "top_weibo": weibo[:20],
+        "top_douyin": douyin[:20],
+        "stats": {
+            "total": len(items),
+            "weibo": len(weibo),
+            "douyin": len(douyin),
+            "categories": categories,
+            "keywords": keywords,
+        },
+    }
+
+
+class RealtimeCollector:
+    def __init__(self, interval=60, root=ROOT, fetcher=None, db_path=None):
+        self.interval = max(10, int(interval))
+        self.root = Path(root)
+        self.db_path = Path(db_path) if db_path else self.root / "data" / "hotsearch.db"
+        self._fetcher = fetcher
+        self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._snapshot = {
+            "updated_at": "",
+            "last_success_at": "",
+            "interval": self.interval,
+            "error": "",
+            "items": [],
+            "top_weibo": [],
+            "top_douyin": [],
+            "stats": {"total": 0, "weibo": 0, "douyin": 0, "categories": [], "keywords": []},
+        }
+        try:
+            stored = store.get_latest_snapshot(self.db_path)
+            if stored:
+                self._snapshot = stored
+        except Exception:
+            logger.warning("读取 SQLite 实时快照失败", exc_info=True)
+
+    def _default_fetch(self):
+        raw_dir = self.root / "data" / "realtime"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        date_str = g.get_run_date()
+        rows = []
+        errors = []
+        for name, fetcher in (("微博", g.fetch_weibo_realtime), ("抖音", g.fetch_douyin_realtime)):
+            try:
+                rows.extend(fetcher(date_str, raw_dir, write_snapshot=False))
+            except Exception as exc:
+                errors.append(f"{name}实时接口失败：{exc}")
+        if not rows:
+            raise RuntimeError("；".join(errors) or "实时接口未返回数据")
+        return rows, "；".join(errors)
+
+    def _fetch(self):
+        if self._fetcher is None:
+            return self._default_fetch()
+        result = self._fetcher()
+        if isinstance(result, tuple):
+            return result
+        return result, ""
+
+    def refresh(self):
+        with self._refresh_lock:
+            try:
+                rows, errors = self._fetch()
+                snapshot = build_realtime_snapshot(rows, errors, self.interval)
+            except Exception as exc:
+                logger.warning("实时数据刷新失败：%s", exc)
+                with self._lock:
+                    self._snapshot = {**self._snapshot, "error": f"实时刷新失败：{exc}", "checked_at": g.format_beijing_time()}
+                return False
+            try:
+                store.save_realtime_snapshot(snapshot, db_path=self.db_path)
+            except Exception:
+                logger.warning("实时快照写入 SQLite 失败", exc_info=True)
+            with self._lock:
+                self._snapshot = snapshot
+            return True
+
+    def snapshot(self):
+        with self._lock:
+            return json.loads(json.dumps(self._snapshot, ensure_ascii=False))
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="realtime-collector", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.refresh()
+            self._stop.wait(self.interval)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+
+class ReportRunner:
+    def __init__(self, root=ROOT, pipeline=None):
+        self.root = Path(root)
+        self.pipeline = pipeline or g.run_pipeline
+        self._lock = threading.Lock()
+        self._thread = None
+        self._state = {
+            "running": False,
+            "last_run_at": "",
+            "last_success_at": "",
+            "last_error": "",
+            "last_summary": None,
+        }
+
+    def status(self):
+        with self._lock:
+            return dict(self._state)
+
+    def start(self, date_str=None):
+        with self._lock:
+            if self._state["running"]:
+                return False
+            self._state.update({"running": True, "last_error": "", "last_run_at": g.format_beijing_time()})
+        self._thread = threading.Thread(target=self._run, args=(date_str,), name="report-runner", daemon=True)
+        self._thread.start()
+        return True
+
+    def _run(self, date_str):
+        try:
+            summary = self.pipeline(root=self.root, date_str=date_str)
+        except Exception as exc:
+            logger.exception("生成报告失败")
+            with self._lock:
+                self._state.update({"running": False, "last_error": str(exc)})
+            return
+        with self._lock:
+            self._state.update(
+                {
+                    "running": False,
+                    "last_error": "",
+                    "last_success_at": g.format_beijing_time(),
+                    "last_summary": summary,
+                }
+            )
+
+
+def list_history(root=ROOT, db_path=None):
+    root = Path(root)
+    db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
+    store.init_db(db_path)
+    summaries = store.get_report_summaries(db_path)
+    output_root = root / "output"
+    dates = set(summaries.keys())
+    if output_root.exists():
+        for date_dir in output_root.iterdir():
+            if date_dir.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_dir.name):
+                dates.add(date_dir.name)
+    entries = []
+    for date_str in sorted(dates, reverse=True):
+        date_dir = output_root / date_str
+        summary = summaries.get(date_str)
+        if not summary:
+            summary_path = date_dir / "summary.json"
+            if summary_path.exists():
+                try:
+                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                except Exception:
+                    summary = {}
+        files = []
+        if date_dir.exists():
+            for file_path in sorted(date_dir.iterdir()):
+                if not file_path.is_file():
+                    continue
+                ext = file_path.suffix.lower().lstrip(".")
+                if ext not in {"html", "xlsx", "docx", "txt"}:
+                    continue
+                files.append(
+                    {
+                        "name": file_path.name,
+                        "ext": ext,
+                        "size": file_path.stat().st_size,
+                        "url": f"/files/{date_str}/{quote(file_path.name)}",
+                    }
+                )
+        entries.append({"date": date_str, "summary": summary or {}, "files": files})
+    return entries
+
+
+def tail_file(path, max_lines=120):
+    try:
+        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+        return lines[-max_lines:]
+    except Exception:
+        return []
+
+
+class RunRequest(BaseModel):
+    date: str | None = None
+
+
+class ScheduleRequest(BaseModel):
+    action: str
+    time: str | None = None
+    every: int | None = None
+
+
+def _error(message, status_code=400):
+    return JSONResponse(status_code=status_code, content={"error": message})
+
+
+def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler=None, start_collector=True):
+    root = Path(root)
+    db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
+    store.init_db(db_path)
+    try:
+        store.sync_reports_from_output(root, db_path=db_path)
+    except Exception:
+        logger.warning("同步历史报告到 SQLite 失败", exc_info=True)
+    collector = collector or RealtimeCollector(root=root, db_path=db_path)
+    runner = runner or ReportRunner(root=root)
+    log_handler = log_handler or LOG_BUFFER
+    schedule_cache = {"at": 0.0, "value": None}
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if start_collector and hasattr(collector, "start"):
+            collector.start()
+        try:
+            yield
+        finally:
+            if start_collector and hasattr(collector, "stop"):
+                collector.stop()
+
+    app = FastAPI(title="微博抖音实时热点大屏 API", version="3.0.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def schedule_status(max_age=5):
+        now = time.time()
+        cached = schedule_cache["value"]
+        if cached is not None and now - schedule_cache["at"] < max_age:
+            return cached
+        value = scheduler.get_task_status()
+        schedule_cache.update({"at": now, "value": value})
+        return value
+
+    @app.get("/")
+    def index():
+        return {
+            "service": "微博抖音实时热点大屏 API",
+            "frontend": "http://localhost:5173",
+            "docs": "/docs",
+            "database": str(db_path),
+        }
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "database": str(db_path), "db": store.get_db_stats(db_path)}
+
+    @app.get("/api/realtime")
+    def realtime():
+        return collector.snapshot()
+
+    @app.post("/api/realtime/refresh")
+    def refresh_realtime():
+        ok = collector.refresh()
+        return {"ok": ok, "snapshot": collector.snapshot()}
+
+    @app.get("/api/status")
+    def status():
+        history = list_history(root, db_path)
+        return {
+            "now": g.format_beijing_time(),
+            "root": str(root),
+            "runner": runner.status(),
+            "schedule": schedule_status(),
+            "latest": history[0] if history else None,
+            "history_count": len(history),
+            "database": {"path": str(db_path), **store.get_db_stats(db_path)},
+        }
+
+    @app.get("/api/history")
+    def history():
+        return {"items": list_history(root, db_path)}
+
+    @app.get("/api/logs")
+    def logs():
+        return {"live": log_handler.lines(), "scheduler": tail_file(root / "logs" / "scheduler.log")}
+
+    @app.post("/api/run")
+    def run_report(payload: RunRequest | None = None):
+        payload = payload or RunRequest()
+        date_str = payload.date
+        if date_str:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+                return _error("日期格式必须为 YYYY-MM-DD", 400)
+            try:
+                datetime.strptime(date_str, "%Y-%m-%d")
+            except ValueError:
+                return _error("日期格式必须为 YYYY-MM-DD", 400)
+        if not runner.start(date_str):
+            return _error("已有报告生成任务正在运行", 409)
+        return JSONResponse(status_code=202, content={"ok": True, "runner": runner.status()})
+
+    @app.post("/api/schedule")
+    def schedule(payload: ScheduleRequest):
+        try:
+            if payload.action == "install":
+                if payload.time:
+                    result = scheduler.install_daily_task(payload.time, root=root)
+                else:
+                    result = scheduler.install_interval_task(payload.every or scheduler.DEFAULT_INTERVAL_MINUTES, root=root)
+            elif payload.action == "uninstall":
+                result = scheduler.uninstall_daily_task()
+            else:
+                return _error("未知操作", 400)
+        except Exception as exc:
+            return _error(str(exc), 400)
+        schedule_cache.update({"at": 0.0, "value": None})
+        return {"ok": True, "result": result, "schedule": schedule_status()}
+
+    @app.get("/files/{date_str}/{filename}")
+    def serve_file(date_str: str, filename: str):
+        if (
+            not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str)
+            or not filename
+            or filename in {".", ".."}
+            or "/" in filename
+            or "\\" in filename
+        ):
+            return _error("not found", 404)
+        base = (root / "output" / date_str).resolve()
+        target = (base / filename).resolve()
+        if target.parent != base or not target.is_file():
+            return _error("not found", 404)
+        media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        if filename.endswith(".html"):
+            media_type = "text/html; charset=utf-8"
+        elif filename.endswith(".txt"):
+            media_type = "text/plain; charset=utf-8"
+        headers = {"Cache-Control": "no-store"}
+        if filename.endswith((".xlsx", ".docx")):
+            headers["Content-Disposition"] = f'attachment; filename="{quote(filename)}"'
+        return FileResponse(target, media_type=media_type, headers=headers)
+
+    return app
+
+
+app = create_app()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="启动微博抖音实时数据大屏后端 API（FastAPI）")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机 127.0.0.1")
+    parser.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
+    parser.add_argument("--interval", type=int, default=60, help="实时数据刷新间隔（秒），默认 60")
+    parser.add_argument("--open", action="store_true", help="启动后打开前端地址")
+    args = parser.parse_args(argv)
+
+    setup_logging()
+    collector = RealtimeCollector(interval=args.interval, root=ROOT)
+    web_app = create_app(root=ROOT, collector=collector, start_collector=True)
+    url = f"http://127.0.0.1:{args.port}/"
+    logger.info("后端 API 已启动（FastAPI）：%s（监听 %s:%s，刷新间隔 %ss，SQLite：%s）", url, args.host, args.port, collector.interval, store.DEFAULT_DB_PATH)
+    if args.open:
+        try:
+            webbrowser.open("http://127.0.0.1:5173/")
+        except Exception:
+            pass
+    uvicorn.run(web_app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

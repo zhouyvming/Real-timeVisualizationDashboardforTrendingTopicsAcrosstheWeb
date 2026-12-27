@@ -1,11 +1,17 @@
 import json
+import logging
+import os
 import re
 import shutil
 import sys
+import time
 from collections import Counter
-from datetime import datetime
-from html import unescape
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from html import escape as html_escape, unescape
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import quote
 
 import jieba
 import matplotlib.pyplot as plt
@@ -30,18 +36,30 @@ MONITOR_URL = "https://vip001.net/news-wire"
 MONITOR_SOURCE_NAME = "全网热搜监测页"
 ARCHIVE_URL_TEMPLATE = "https://raw.githubusercontent.com/lxw15337674/weibo-trending-hot-history/master/archives/{date}.md"
 ARCHIVE_REPO_URL_TEMPLATE = "https://github.com/lxw15337674/weibo-trending-hot-history/blob/master/archives/{date}.md"
+WEIBO_REALTIME_URL = "https://weibo.com/ajax/side/hotSearch"
+DOUYIN_REALTIME_URL = "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"
+FALLBACK_WEIBO_SOURCE = "微博实时热搜接口（降级）"
+FALLBACK_DOUYIN_SOURCE = "抖音实时热搜接口（降级）"
+DOUYIN_LABEL_MAP = {1: "新", 2: "热", 3: "热", 4: "爆", 5: "暖"}
 WEIBO_COLOR = "E94B5F"
 DOUYIN_COLOR = "00B8A9"
 INK = "18212B"
 MUTED = "67727E"
 PAPER = "#F6F4EF"
 HTML_PAGE_LIMIT = 20
+MAX_MONITOR_PAGES = 200
+RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = 1.5
+BEIJING_TZ = timezone(timedelta(hours=8))
+TEMPLATE_PATH = ROOT / "templates" / "dashboard.html"
 REQUEST_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
     )
 }
+logger = logging.getLogger(__name__)
 
 MONITOR_COLUMNS = ["平台", "标题", "记录时间", "小时", "标签", "链接", "主题分类", "主数据源"]
 ARCHIVE_COLUMNS = ["标题", "微博分类", "最高热度", "可解析榜单排名", "链接"]
@@ -61,22 +79,34 @@ STOPWORDS = set(
 )
 
 
+USAGE = "用法: python generate_deliverables.py [YYYY-MM-DD]"
+
+
 def get_run_date():
-    return datetime.now().strftime("%Y-%m-%d")
+    return datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+
+
+def format_beijing_time(now=None):
+    return (now or datetime.now(BEIJING_TZ)).astimezone(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def parse_run_date_arg(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
-    usage = "用法: python generate_deliverables.py [YYYY-MM-DD]"
     if not args:
         return None
+    if args[0] in {"-h", "--help"}:
+        print(USAGE)
+        print("不传日期时抓取当天数据；传入 YYYY-MM-DD 可补跑指定日期。")
+        raise SystemExit(0)
     if len(args) != 1:
-        raise SystemExit(usage)
+        raise SystemExit(USAGE)
     date_str = args[0]
     try:
-        datetime.strptime(date_str, "%Y-%m-%d")
+        parsed = datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError as exc:
-        raise SystemExit(usage) from exc
+        raise SystemExit(USAGE) from exc
+    if parsed.strftime("%Y-%m-%d") != date_str:
+        raise SystemExit(USAGE)
     return date_str
 
 
@@ -128,9 +158,14 @@ def category_for(title):
 
 
 def clean_time(value):
-    text = str(value).strip()
-    match = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", text)
-    return match.group(1) if match else text[-19:]
+    text = str(value or "").strip()
+    match = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})", text)
+    return f"{match.group(1)} {match.group(2)}" if match else ""
+
+
+def safe_link(value):
+    link = str(value or "").strip()
+    return link if re.match(r"^https?://", link, re.I) else ""
 
 
 def empty_archive_frame():
@@ -142,24 +177,28 @@ def normalize_monitor_rows(rows, date_str):
     for row in rows:
         ts = clean_time(row.get("time", ""))
         source = row.get("source")
-        if not ts.startswith(date_str) or source not in {"微", "抖"}:
+        title = str(row.get("title", "")).strip()
+        if not title or not ts.startswith(date_str) or source not in {"微", "抖"}:
             continue
         platform = "微博" if source == "微" else "抖音"
+        label = str(row.get("label") or "").strip() or "无"
         normalized.append(
             {
                 "平台": platform,
-                "标题": str(row.get("title", "")).strip(),
+                "标题": title,
                 "记录时间": ts,
                 "小时": int(ts[11:13]),
-                "标签": (row.get("label") or "无").strip() or "无",
-                "链接": row.get("link", ""),
-                "主题分类": category_for(str(row.get("title", ""))),
-                "主数据源": MONITOR_SOURCE_NAME,
+                "标签": label,
+                "链接": safe_link(row.get("link", "")),
+                "主题分类": category_for(title),
+                "主数据源": str(row.get("origin") or MONITOR_SOURCE_NAME),
             }
         )
     if not normalized:
         return pd.DataFrame(columns=MONITOR_COLUMNS)
-    df = pd.DataFrame(normalized).drop_duplicates(["平台", "标题"]).sort_values(["平台", "记录时间"])
+    df = pd.DataFrame(normalized)
+    df = df.sort_values(["平台", "标题", "记录时间"], kind="mergesort").drop_duplicates(["平台", "标题"], keep="first")
+    df = df.sort_values(["平台", "记录时间"], kind="mergesort")
     return df.reset_index(drop=True)
 
 
@@ -194,7 +233,79 @@ def get_http_get(http_get=None):
     return requests.get
 
 
-def parse_monitor_page_html(text):
+def http_get_with_retry(http_get, url, *, timeout=30, headers=None, retries=RETRY_ATTEMPTS, backoff=RETRY_BACKOFF_SECONDS, sleep=time.sleep):
+    attempts = max(1, retries)
+    for attempt in range(attempts):
+        try:
+            response = http_get(url, timeout=timeout, headers=headers)
+        except Exception:
+            if attempt >= attempts - 1:
+                raise
+            sleep(backoff * (2**attempt))
+            continue
+        status = getattr(response, "status_code", 200)
+        if status in RETRY_STATUS_CODES and attempt < attempts - 1:
+            logger.warning("请求 %s 返回 %s，准备重试", url, status)
+            sleep(backoff * (2**attempt))
+            continue
+        response.raise_for_status()
+        return response
+    raise RuntimeError(f"请求失败: {url}")
+
+
+class _MonitorPageParser(HTMLParser):
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = []
+        self._article = None
+        self._capture = None
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {name: (value or "") for name, value in attrs}
+        classes = set(attr_map.get("class", "").split())
+        if tag == "article" and "hot-row" in classes:
+            self._article = {"source": "", "title": "", "link": "", "time": "", "label": ""}
+            self._capture = None
+            return
+        if self._article is None or tag in self.VOID_TAGS:
+            return
+        if self._capture is not None:
+            self._capture["depth"] += 1
+            return
+        if tag == "span" and "source-tag" in classes:
+            self._capture = {"field": "source", "tag": tag, "depth": 0}
+        elif tag == "a" and "hot-title" in classes:
+            self._article["link"] = attr_map.get("href", "")
+            self._capture = {"field": "title", "tag": tag, "depth": 0}
+        elif tag == "span" and "hot-label" in classes:
+            self._capture = {"field": "label", "tag": tag, "depth": 0}
+        elif tag == "div" and "captured-at" in classes:
+            self._capture = {"field": "time", "tag": tag, "depth": 0}
+
+    def handle_endtag(self, tag):
+        if self._article is None or tag in self.VOID_TAGS:
+            return
+        if self._capture is not None:
+            if self._capture["depth"] > 0:
+                self._capture["depth"] -= 1
+                return
+            if tag == self._capture["tag"]:
+                self._capture = None
+            return
+        if tag == "article":
+            self.rows.append(self._article)
+            self._article = None
+
+    def handle_data(self, data):
+        if self._article is None or self._capture is None:
+            return
+        field = self._capture["field"]
+        self._article[field] += data
+
+
+def _parse_monitor_page_html_regex(text):
     pattern = re.compile(
         r'<article class="hot-row".*?<span class="source-tag">\s*(.*?)\s*</span>.*?'
         r'<a class="hot-title" href="(.*?)"[^>]*>(.*?)</a>.*?'
@@ -216,31 +327,56 @@ def parse_monitor_page_html(text):
     return rows
 
 
+def parse_monitor_page_html(text):
+    parser = _MonitorPageParser()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception:
+        logger.debug("HTMLParser 解析失败，回退到正则解析", exc_info=True)
+    rows = []
+    for item in parser.rows:
+        row = {key: str(item.get(key, "")).strip() for key in ("source", "title", "link", "time", "label")}
+        if row["source"] and row["title"] and row["time"]:
+            rows.append(row)
+    if rows:
+        return rows
+    return _parse_monitor_page_html_regex(text)
+
+
+def parse_total_pages(text):
+    match = re.search(r"第\s*\d+\s*/\s*(\d+)\s*页", text)
+    return int(match.group(1)) if match else None
+
+
 def fetch_monitor_rows(date_str, raw_dir, http_get=None):
     http_get = get_http_get(http_get)
     rows = []
     page = 1
-    while True:
+    total_pages = None
+    while page <= MAX_MONITOR_PAGES:
         url = MONITOR_URL if page == 1 else f"{MONITOR_URL}?page={page}"
-        response = http_get(url, timeout=30, headers=REQUEST_HEADERS)
-        response.raise_for_status()
+        response = http_get_with_retry(http_get, url, headers=REQUEST_HEADERS)
         html = response.text
         (raw_dir / f"vip001_page_{page}.html").write_text(html, encoding="utf-8")
+        if total_pages is None:
+            total_pages = parse_total_pages(html)
         page_rows = parse_monitor_page_html(html)
         if not page_rows:
             break
         same_day_rows = [row for row in page_rows if clean_time(row["time"]).startswith(date_str) and row["source"] in {"微", "抖"}]
         rows.extend(same_day_rows)
-        timestamps = [clean_time(row["time"])[:10] for row in page_rows if clean_time(row["time"])]
-        if timestamps and max(timestamps) < date_str:
+        dates = [clean_time(row["time"])[:10] for row in page_rows if clean_time(row["time"])]
+        if dates and max(dates) < date_str:
             break
-        if same_day_rows and "下一页" not in html:
+        if total_pages is not None and page >= total_pages:
             break
-        if not same_day_rows and timestamps and min(timestamps) < date_str:
+        if not same_day_rows and dates and min(dates) < date_str:
             break
+        if total_pages is None and "下一页" not in html:
+            break
+        logger.info("已抓取 %s 第 %s 页，累计 %s 条", date_str, page, len(rows))
         page += 1
-        if page > 200:
-            break
     if not rows:
         raise ValueError(f"{date_str} 无可用微博/抖音实时数据")
     snapshot_path = raw_dir / "monitor_rows.json"
@@ -252,8 +388,7 @@ def fetch_weibo_archive(date_str, raw_dir, http_get=None):
     http_get = get_http_get(http_get)
     url = ARCHIVE_URL_TEMPLATE.format(date=date_str)
     try:
-        response = http_get(url, timeout=30, headers=REQUEST_HEADERS)
-        response.raise_for_status()
+        response = http_get_with_retry(http_get, url, headers=REQUEST_HEADERS)
         text = response.text
         (raw_dir / "weibo_archive.md").write_text(text, encoding="utf-8")
         archive = parse_weibo_archive_text(text)
@@ -261,6 +396,116 @@ def fetch_weibo_archive(date_str, raw_dir, http_get=None):
     except Exception as exc:
         (raw_dir / "weibo_archive_error.txt").write_text(str(exc), encoding="utf-8")
         return empty_archive_frame()
+
+
+def fetch_weibo_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    http_get = get_http_get(http_get)
+    headers = {
+        **REQUEST_HEADERS,
+        "Referer": "https://weibo.com/",
+        "Accept": "application/json, text/plain, */*",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    response = http_get_with_retry(http_get, WEIBO_REALTIME_URL, headers=headers)
+    payload = response.json()
+    if write_snapshot:
+        (raw_dir / "fallback_weibo.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ts = format_beijing_time(now)
+    rows = []
+    for item in (payload.get("data") or {}).get("realtime") or []:
+        word = str(item.get("word") or "").strip()
+        if not word:
+            continue
+        rank = item.get("realpos")
+        rows.append(
+            {
+                "source": "微",
+                "title": word,
+                "link": f"https://s.weibo.com/weibo?q={quote(word, safe='')}",
+                "time": f"时间：{ts}",
+                "label": str(item.get("label_name") or "").strip(),
+                "origin": FALLBACK_WEIBO_SOURCE,
+                "heat": int(item.get("num") or 0),
+                "rank": int(rank) if isinstance(rank, (int, float)) and rank else None,
+            }
+        )
+    return rows
+
+
+def fetch_douyin_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    http_get = get_http_get(http_get)
+    response = http_get_with_retry(http_get, DOUYIN_REALTIME_URL, headers=REQUEST_HEADERS)
+    payload = response.json()
+    if write_snapshot:
+        (raw_dir / "fallback_douyin.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ts = format_beijing_time(now)
+    rows = []
+    for item in payload.get("word_list") or []:
+        word = str(item.get("word") or "").strip()
+        if not word:
+            continue
+        label_code = item.get("label")
+        label = DOUYIN_LABEL_MAP.get(label_code, "") if isinstance(label_code, int) else str(label_code or "")
+        rows.append(
+            {
+                "source": "抖",
+                "title": word,
+                "link": f"https://www.douyin.com/search/{quote(word, safe='')}?type=general",
+                "time": f"时间：{ts}",
+                "label": label,
+                "origin": FALLBACK_DOUYIN_SOURCE,
+                "heat": int(item.get("hot_value") or 0),
+                "rank": None,
+            }
+        )
+    return rows
+
+
+def fetch_realtime_fallbacks(date_str, raw_dir, http_get=None, now=None):
+    now = now or datetime.now(BEIJING_TZ)
+    if date_str != now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d"):
+        raise ValueError("降级实时接口仅适用于当天数据")
+    weibo_rows = fetch_weibo_realtime(date_str, raw_dir, http_get=http_get, now=now)
+    douyin_rows = fetch_douyin_realtime(date_str, raw_dir, http_get=http_get, now=now)
+    if not weibo_rows or not douyin_rows:
+        raise ValueError("降级实时接口未返回完整的微博/抖音数据")
+    rows = weibo_rows + douyin_rows
+    (raw_dir / "fallback_rows.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    return rows
+
+
+def fetch_monitor_with_fallback(date_str, raw_dir, http_get=None, now=None):
+    try:
+        return fetch_monitor_rows(date_str, raw_dir, http_get=http_get)
+    except Exception as primary_exc:
+        logger.warning("主数据源抓取失败，尝试降级实时接口：%s", primary_exc)
+    try:
+        return fetch_realtime_fallbacks(date_str, raw_dir, http_get=http_get, now=now)
+    except Exception as fallback_exc:
+        raise RuntimeError(f"主数据源抓取失败（{primary_exc}），降级实时接口也失败（{fallback_exc}）") from fallback_exc
+
+
+def archive_from_fallback_rows(rows):
+    records = []
+    for row in rows:
+        if row.get("source") != "微" or not row.get("heat"):
+            continue
+        title = str(row.get("title") or "").strip()
+        if not title:
+            continue
+        records.append(
+            {
+                "标题": title,
+                "微博分类": "实时热搜",
+                "最高热度": int(row.get("heat") or 0),
+                "可解析榜单排名": row.get("rank"),
+                "链接": safe_link(row.get("link", "")),
+            }
+        )
+    if not records:
+        return empty_archive_frame()
+    df = pd.DataFrame(records, columns=ARCHIVE_COLUMNS)
+    return df.drop_duplicates("标题", keep="first").reset_index(drop=True)
 
 
 def enrich(monitor, archive):
@@ -278,11 +523,12 @@ def enrich(monitor, archive):
 
 
 def keyword_counts(df, n=50):
+    jieba.setLogLevel(logging.ERROR)
     counter = Counter()
     for title in df["标题"]:
         for word in jieba.lcut(title):
             word = word.strip().replace("#", "")
-            if len(word) >= 2 and word not in STOPWORDS and not re.fullmatch(r"\d+", word):
+            if len(word) >= 2 and word not in STOPWORDS and not re.fullmatch(r"[\W_\d]+", word):
                 counter[word] += 1
     return counter.most_common(n)
 
@@ -290,6 +536,20 @@ def keyword_counts(df, n=50):
 def setup_fonts():
     plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "DejaVu Sans"]
     plt.rcParams["axes.unicode_minus"] = False
+
+
+def find_cjk_font():
+    candidates = [
+        Path("C:/Windows/Fonts/msyh.ttc"),
+        Path("C:/Windows/Fonts/simhei.ttf"),
+        Path("C:/Windows/Fonts/simsun.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/System/Library/Fonts/PingFang.ttc"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return None
 
 
 def make_charts(df, output_dir):
@@ -345,7 +605,7 @@ def make_charts(df, output_dir):
 
     words = dict(keyword_counts(df, 120)) or {"热点": 1}
     wc = WordCloud(
-        font_path="C:/Windows/Fonts/msyh.ttc",
+        font_path=find_cjk_font(),
         width=1400,
         height=700,
         background_color=PAPER,
@@ -368,6 +628,9 @@ def style_excel(path, tables):
             cell.font = Font(name="Microsoft YaHei", bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor=INK)
             cell.alignment = Alignment(horizontal="center", vertical="center")
+            if cell.value == "占比":
+                for r in range(2, ws.max_row + 1):
+                    ws.cell(r, cell.column).number_format = "0.0%"
         for row in ws.iter_rows(min_row=2):
             for cell in row:
                 cell.font = Font(name="Microsoft YaHei", size=10, color=INK)
@@ -411,21 +674,23 @@ def style_excel(path, tables):
     wb.save(path)
 
 
-def build_sources_table(date_str, archive_available):
+def build_sources_table(date_str, archive_available, sources=None):
     archive_note = "小时级历史归档，用于热度与分类补充" if archive_available else "未获取到当日微博补充源，本次报告仅保留主源字段"
-    return pd.DataFrame(
-        [
-            ["统计日期", date_str, "北京时间（Asia/Shanghai）"],
-            ["统计口径", "全天去重", "当天公开历史源出现过至少一次的唯一标题"],
-            ["主数据源", MONITOR_URL, "公开页面声明每2分钟同步；本次抽取微博与抖音"],
-            ["微博补充源", ARCHIVE_REPO_URL_TEMPLATE.format(date=date_str), archive_note],
-            ["覆盖限制", "非平台官方完整日志", "受公开源抓取成功率、去重逻辑和页面保留策略影响"],
-        ],
-        columns=["项目", "内容", "说明"],
-    )
+    rows = [
+        ["统计日期", date_str, "北京时间（Asia/Shanghai）"],
+        ["统计口径", "全天去重", "当天公开历史源出现过至少一次的唯一标题"],
+        ["主数据源", MONITOR_URL, "公开页面声明每2分钟同步；本次抽取微博与抖音"],
+        ["微博补充源", ARCHIVE_REPO_URL_TEMPLATE.format(date=date_str), archive_note],
+    ]
+    if sources:
+        rows.append(["实际抓取来源", " / ".join(sources), "逐条来源见“全天去重榜单”的“主数据源”列"])
+    if any("降级" in source for source in sources or []):
+        rows.append(["降级说明", "主监测页不可用时启用平台实时接口", "降级数据为抓取时刻实时快照，不代表全天记录流"])
+    rows.append(["覆盖限制", "非平台官方完整日志", "受公开源抓取成功率、去重逻辑和页面保留策略影响"])
+    return pd.DataFrame(rows, columns=["项目", "内容", "说明"])
 
 
-def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_available):
+def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_available, sources=None):
     path = output_dir / f"{date_str}_微博抖音热搜全天汇总.xlsx"
     summary = (
         df.groupby("平台")
@@ -436,7 +701,7 @@ def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_availabl
     hourly_out = hourly.reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
     cats_out = cats.reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
     tags = pd.crosstab(df["标签"], df["平台"]).reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
-    sources = build_sources_table(date_str, archive_available)
+    source_table = build_sources_table(date_str, archive_available, sources)
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="全天去重榜单", index=False)
         summary.to_excel(writer, sheet_name="平台汇总", index=False)
@@ -444,14 +709,14 @@ def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_availabl
         cats_out.to_excel(writer, sheet_name="主题分析", index=False)
         tags.to_excel(writer, sheet_name="标签分析", index=False)
         archive.to_excel(writer, sheet_name="微博补充数据", index=False)
-        sources.to_excel(writer, sheet_name="来源说明", index=False)
+        source_table.to_excel(writer, sheet_name="来源说明", index=False)
     tables = {
         "全天去重榜单": f"A1:{get_column_letter(len(df.columns))}{len(df)+1}",
         "平台汇总": f"A1:E{len(summary)+1}",
         "主题分析": f"A1:C{len(cats_out)+1}",
         "标签分析": f"A1:C{len(tags)+1}",
         "微博补充数据": f"A1:E{len(archive)+1}",
-        "来源说明": f"A1:C{len(sources)+1}",
+        "来源说明": f"A1:C{len(source_table)+1}",
     }
     style_excel(path, tables)
     return path
@@ -492,22 +757,25 @@ def add_kpi_table(doc, items):
     return table
 
 
-def build_word_notes(date_str, archive_count):
+def build_word_notes(date_str, archive_count, sources=None):
     archive_line = (
         f"微博补充源为小时级历史归档，本次匹配到 {archive_count} 条去重话题并补充热度/分类信息。"
         if archive_count
         else "微博补充源本次未获取到可用数据，因此报告中的微博热度和补充分类字段可能为空。"
     )
-    return [
+    notes = [
         f"主数据源为公开全网热搜监测页；页面声明每 2 分钟同步微博、百度、抖音。本报告仅抽取 {date_str} 的微博和抖音。",
         "全天去重指当天公开历史源中出现过至少一次的唯一标题，不代表平台官方完整日志。",
         "主数据源呈现的是新记录流，不提供所有话题的持续在榜时长和实时名次。",
         archive_line,
         "主题分类由关键词规则生成，仅用于结构观察，不构成平台官方分类。",
     ]
+    if any("降级" in source for source in sources or []):
+        notes.insert(0, "本次主监测页抓取失败，已启用平台实时热搜接口作为降级数据源；降级数据仅代表抓取时刻的实时快照，不代表全天记录流。")
+    return notes
 
 
-def make_word(df, archive, output_dir, date_str):
+def make_word(df, archive, output_dir, date_str, sources=None):
     path = output_dir / f"{date_str}_微博抖音热搜分析报告.docx"
     doc = Document()
     section = doc.sections[0]
@@ -559,7 +827,7 @@ def make_word(df, archive, output_dir, date_str):
             p.runs[-1].font.color.rgb = RGBColor.from_string(MUTED)
 
     doc.add_heading("数据口径与限制", level=1)
-    for note in build_word_notes(date_str, len(archive)):
+    for note in build_word_notes(date_str, len(archive), sources=sources):
         doc.add_paragraph(note, style="List Bullet")
 
     new_section = doc.add_section()
@@ -585,44 +853,24 @@ def make_word(df, archive, output_dir, date_str):
     return path
 
 
+def json_for_script(obj):
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("</", "<\\/")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def build_html(date_str, payload):
+    template = TEMPLATE_PATH.read_text(encoding="utf-8")
     stamp = date_str.replace("-", " / ")
-    return f"""<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{date_str} 微博抖音热搜大屏</title>
-<style>
-@font-face{{font-family:dash;src:local("Microsoft YaHei")}}*{{box-sizing:border-box}}body{{margin:0;background:#f6f4ef;color:#18212b;font-family:dash,"Microsoft YaHei",sans-serif}}body:before{{content:"";position:fixed;inset:0;pointer-events:none;background-image:radial-gradient(#18212b10 1px,transparent 1px);background-size:18px 18px}}
-.wrap{{max-width:1500px;margin:auto;padding:42px 34px 80px}}.hero{{display:grid;grid-template-columns:1.55fr .45fr;gap:24px;align-items:end;border-bottom:2px solid #18212b;padding-bottom:24px}}.eyebrow{{font-size:12px;letter-spacing:.22em;color:#67727e;font-weight:700}}.hero h1{{font-family:Georgia,"Microsoft YaHei",serif;font-size:clamp(42px,6.2vw,86px);line-height:1;margin:14px 0 8px;letter-spacing:-.07em;white-space:nowrap}}.hero p{{color:#67727e}}.stamp{{text-align:right;font:700 18px Georgia;border:1px solid #18212b;padding:18px;background:#fff9;transform:rotate(-2deg)}}
-.kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:24px 0}}.kpi{{background:#fff;border:1px solid #dfe3e4;border-radius:18px;padding:20px;box-shadow:0 14px 35px #18212b0b}}.kpi b{{display:block;font:700 36px Georgia}}.kpi span{{color:#67727e;font-size:13px}}.red{{border-top:5px solid #e94b5f}}.cyan{{border-top:5px solid #00b8a9}}.ink{{border-top:5px solid #18212b}}
-.grid{{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:"trend trend words" "categories weibo douyin";gap:18px;align-items:stretch}}.grid>div,.grid>aside{{display:contents}}.trend-panel{{grid-area:trend}}.categories-panel{{grid-area:categories;display:flex;flex-direction:column}}.words-panel{{grid-area:words}}.weibo-panel{{grid-area:weibo}}.douyin-panel{{grid-area:douyin}}.panel{{background:#ffffffd9;border:1px solid #dfe3e4;border-radius:20px;padding:22px;box-shadow:0 18px 45px #18212b0b;margin:0}}.panel h2{{font:700 20px Georgia,"Microsoft YaHei";margin:0 0 6px}}.sub{{font-size:12px;color:#67727e;margin-bottom:18px}}.chart{{width:100%;height:310px}}.legend{{display:flex;gap:16px;font-size:12px;color:#67727e}}.dot{{width:9px;height:9px;border-radius:50%;display:inline-block;margin-right:5px}}#categories{{display:grid;grid-auto-rows:minmax(52px,1fr);flex:1}}.barrow{{display:grid;grid-template-columns:76px 1fr 38px;gap:10px;align-items:center;margin:0;padding:10px 0;border-bottom:1px solid #e9ebea;font-size:12px}}.barrow:last-child{{border-bottom:0}}.barrow b{{line-height:1.35}}.barrow span{{font:700 13px Georgia;text-align:right;color:#67727e}}.track{{height:18px;background:#eef0ef;border-radius:20px;overflow:hidden;box-shadow:inset 0 1px 2px #18212b12}}.fill{{height:100%;border-radius:20px;background:#18212b}}
-.words{{display:flex;flex-wrap:wrap;gap:9px}}.word{{padding:7px 11px;border-radius:999px;background:#f1efe9;border:1px solid #dedbd3;font-size:calc(11px + var(--n)*.35px)}}.hotlist{{display:grid;gap:9px}}.hot{{display:grid;grid-template-columns:28px 1fr auto;gap:10px;padding:10px;border-bottom:1px solid #eee}}.hot b{{font-family:Georgia;color:#e94b5f}}.hot small{{color:#67727e}}.hot a{{color:#18212b;text-decoration:none;font-weight:600;text-underline-offset:3px}}.hot a:hover{{color:#e94b5f;text-decoration:underline}}.douyin-panel .hot a:hover{{color:#00a99c}}
-.full{{margin-top:18px}}.tools{{display:flex;gap:10px;flex-wrap:wrap;margin:15px 0}}.tools input,.tools select{{border:1px solid #ccd2d4;background:#fff;border-radius:10px;padding:10px 12px;font:inherit}}.tools input{{flex:1;min-width:220px}}.full table{{border-collapse:collapse;width:100%;table-layout:fixed;font-size:14px}}.full th{{position:sticky;top:0;background:#18212b;color:#fff;text-align:left;padding:12px 8px}}.full td{{padding:12px 8px;border-bottom:1px solid #e9ebea;line-height:1.5;vertical-align:middle}}.full th:nth-child(1),.full td:nth-child(1){{width:72px}}.full th:nth-child(2),.full td:nth-child(2){{width:86px}}.full th:nth-child(3),.full td:nth-child(3){{width:108px}}.full th:nth-child(4),.full td:nth-child(4){{width:82px}}.full th:nth-child(5),.full td:nth-child(5){{width:auto}}.full td:nth-child(-n+4){{white-space:nowrap}}.full td a{{font-weight:600;text-underline-offset:3px}}tr:hover td{{background:#fff}}.pill{{padding:4px 8px;border-radius:20px;background:#eef0ef;font-size:13px}}.foot{{margin-top:25px;color:#67727e;font-size:11px;line-height:1.8}}.tabs button,.pager button{{border:1px solid #ccd2d4;background:#fff;padding:8px 13px;border-radius:99px;cursor:pointer}}.tabs button.active{{background:#18212b;color:#fff}}.pager{{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin-top:14px;color:#67727e;font-size:13px}}.pager button:disabled{{opacity:.35;cursor:not-allowed}}
-@media(max-width:1100px){{.grid{{grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"trend trend" "categories words" "weibo douyin"}}}}@media(max-width:700px){{.hero,.grid{{grid-template-columns:1fr}}.grid{{grid-template-areas:"trend" "words" "categories" "weibo" "douyin"}}.stamp{{text-align:left}}.kpis{{grid-template-columns:repeat(2,1fr)}}.wrap{{padding:24px 14px}}.tablewrap{{overflow:auto}}}}
-</style></head><body><main class="wrap">
-<header class="hero"><div><div class="eyebrow">SOCIAL PULSE / DAILY BRIEF</div><h1>热搜观察日报</h1><p>微博 × 抖音 · 全天去重 · 公开历史数据</p></div><div class="stamp">{stamp}<br><small>ASIA · SHANGHAI</small></div></header>
-<section class="kpis" id="kpis"></section>
-<section class="grid"><div>
-<div class="panel trend-panel"><h2>新话题记录节奏</h2><div class="sub">按公开监测源首次记录小时统计</div><div class="legend"><span><i class="dot" style="background:#e94b5f"></i>微博</span><span><i class="dot" style="background:#00b8a9"></i>抖音</span></div><svg id="trend" class="chart"></svg></div>
-<div class="panel categories-panel"><h2>主题结构</h2><div class="sub">基于关键词规则的观察分类</div><div id="categories"></div></div></div>
-<aside><div class="panel words-panel"><h2>热词脉冲</h2><div class="sub">双平台标题高频分词</div><div class="words" id="words"></div></div>
-<div class="panel weibo-panel"><h2>微博热度 TOP 10</h2><div class="sub">小时级历史归档中的最高热度</div><div class="hotlist" id="hotlist"></div></div>
-<div class="panel douyin-panel"><h2>抖音最新记录 TOP 10</h2><div class="sub">按当天最后记录时间排序，公开源未提供热度值</div><div class="hotlist" id="douyinHotlist"></div></div></aside></section>
-<section class="panel full"><h2>全天去重完整榜单</h2><div class="sub">每页展示 20 条，可搜索、筛选并查看原始跳转链接</div><div class="tools"><input id="q" placeholder="搜索标题…"><select id="platform"><option value="">全部平台</option><option>微博</option><option>抖音</option></select><select id="cat"><option value="">全部主题</option></select><div class="tabs"><button class="active" data-p="">全部</button><button data-p="微博">微博</button><button data-p="抖音">抖音</button></div></div><div class="tablewrap"><table><thead><tr><th>平台</th><th>记录时间</th><th>主题</th><th>标签</th><th>标题</th></tr></thead><tbody id="tbody"></tbody></table></div><div class="pager"><span id="pageInfo"></span><button id="prev">上一页</button><button id="next">下一页</button></div></section>
-<div class="foot">数据说明：主数据源为公开“全网热搜”监测页，页面声明每 2 分钟同步微博、百度、抖音；本报告抽取 {date_str} 的微博与抖音新记录流并按标题去重。微博热度补充来自公开小时级历史归档。以上均非平台官方完整日志，可能受公开源抓取成功率和保留策略影响。</div>
-</main><script>const DATA=__DATA__;
-const R=DATA.records,fmt=n=>n.toLocaleString("zh-CN"),wc=R.filter(x=>x["平台"]==="微博").length,dc=R.length-wc;
-document.querySelector("#kpis").innerHTML=[[R.length,"双平台去重总数","ink"],[wc,"微博去重话题","red"],[dc,"抖音去重话题","cyan"],[new Set(R.map(x=>x["主题分类"])).size,"观察主题类别","ink"]].map(x=>`<div class="kpi ${{x[2]}}"><b>${{fmt(x[0])}}</b><span>${{x[1]}}</span></div>`).join("");
-const hours=[...Array(24).keys()], series=p=>hours.map(h=>R.filter(x=>x["平台"]===p&&x["小时"]===h).length), W=series("微博"),D=series("抖音"),mx=Math.max(1,...W,...D),svg=document.querySelector("#trend"),SW=900,SH=280,pad=35;
-svg.setAttribute("viewBox",`0 0 ${{SW}} ${{SH}}`);const xy=(v,i)=>[pad+i*(SW-pad*2)/23,SH-pad-v*(SH-pad*2)/mx],path=(a,c)=>`<path d="${{a.map((v,i)=>`${{i?"L":"M"}}${{xy(v,i).join(",")}}`).join(" ")}}" fill="none" stroke="${{c}}" stroke-width="4" stroke-linecap="round"/>`;
-svg.innerHTML=[0,.25,.5,.75,1].map(v=>`<line x1="${{pad}}" x2="${{SW-pad}}" y1="${{SH-pad-v*(SH-pad*2)}}" y2="${{SH-pad-v*(SH-pad*2)}}" stroke="#18212b18"/>`).join("")+path(W,"#e94b5f")+path(D,"#00b8a9")+hours.filter(h=>h%2===0).map(h=>`<text x="${{xy(0,h)[0]}}" y="${{SH-10}}" text-anchor="middle" fill="#67727e" font-size="11">${{h}}</text>`).join("");
-const cats=[...new Set(R.map(x=>x["主题分类"]))].map(c=>[c,R.filter(x=>x["主题分类"]===c&&x["平台"]==="微博").length,R.filter(x=>x["主题分类"]===c&&x["平台"]==="抖音").length]).sort((a,b)=>b[1]+b[2]-a[1]-a[2]),cm=Math.max(1,...cats.map(x=>x[1]+x[2]));
-document.querySelector("#categories").innerHTML=cats.map(x=>`<div class="barrow"><b>${{x[0]}}</b><div class="track"><div class="fill" style="width:${{(x[1]+x[2])*100/cm}}%;background:linear-gradient(90deg,#e94b5f ${{(x[1]+x[2])?x[1]*100/(x[1]+x[2]):0}}%,#00b8a9 0)"></div></div><span>${{x[1]+x[2]}}</span></div>`).join("");
-const wm=Math.max(1,...DATA.keywords.map(x=>x[1]||1));document.querySelector("#words").innerHTML=DATA.keywords.map(x=>`<span class="word" style="--n:${{x[1]*10/wm}}">${{x[0]}} <b>${{x[1]}}</b></span>`).join("");
-document.querySelector("#hotlist").innerHTML=DATA.topWeibo.map((x,i)=>`<div class="hot"><b>${{i+1}}</b><a href="${{x["链接"]}}" target="_blank" rel="noopener noreferrer">${{x["标题"]}}</a><small>${{fmt(x["最高热度"])}}</small></div>`).join("");
-document.querySelector("#douyinHotlist").innerHTML=DATA.topDouyin.map((x,i)=>`<div class="hot"><b style="color:#00b8a9">${{i+1}}</b><a href="${{x["链接"]}}" target="_blank" rel="noopener noreferrer">${{x["标题"]}}</a><small>${{x["记录时间"].slice(11,16)}}</small></div>`).join("");
-const catSel=document.querySelector("#cat");[...new Set(R.map(x=>x["主题分类"]))].sort().forEach(x=>catSel.insertAdjacentHTML("beforeend",`<option>${{x}}</option>`));let tab="",page=1;const pageSize={HTML_PAGE_LIMIT};
-function render(){{const q=document.querySelector("#q").value.trim(),p=document.querySelector("#platform").value||tab,c=catSel.value;const f=R.filter(x=>(!q||x["标题"].includes(q))&&(!p||x["平台"]===p)&&(!c||x["主题分类"]===c)),pages=Math.max(1,Math.ceil(f.length/pageSize));page=Math.min(page,pages);const show=f.slice((page-1)*pageSize,page*pageSize);document.querySelector("#tbody").innerHTML=show.map(x=>`<tr><td><span class="pill">${{x["平台"]}}</span></td><td>${{x["记录时间"].slice(11,16)}}</td><td>${{x["主题分类"]}}</td><td>${{x["标签"]}}</td><td><a href="${{x["链接"]}}" target="_blank" style="color:#18212b">${{x["标题"]}}</a></td></tr>`).join("");document.querySelector("#pageInfo").textContent=`第 ${{page}} / ${{pages}} 页 · 共 ${{f.length}} 条`;document.querySelector("#prev").disabled=page<=1;document.querySelector("#next").disabled=page>=pages}}
-document.querySelectorAll("input,select").forEach(x=>x.addEventListener("input",()=>{{page=1;render()}}));document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{{document.querySelectorAll(".tabs button").forEach(x=>x.classList.remove("active"));b.classList.add("active");tab=b.dataset.p;document.querySelector("#platform").value="";page=1;render()}});document.querySelector("#prev").onclick=()=>{{page--;render()}};document.querySelector("#next").onclick=()=>{{page++;render()}};render();</script></body></html>""".replace("__DATA__", payload)
+    return (
+        template.replace("__DATE__", html_escape(date_str))
+        .replace("__STAMP__", html_escape(stamp))
+        .replace("__PAGE_LIMIT__", str(HTML_PAGE_LIMIT))
+        .replace("__DATA__", payload)
+    )
 
 
 def make_html(df, archive, output_dir, date_str):
@@ -632,57 +880,124 @@ def make_html(df, archive, output_dir, date_str):
     top_weibo = archive.sort_values("最高热度", ascending=False).head(10).fillna("").to_dict("records")
     top_douyin_df = df[df["平台"] == "抖音"].sort_values("记录时间", ascending=False).head(10)
     top_douyin = top_douyin_df.astype(object).where(pd.notna(top_douyin_df), "").to_dict("records")
-    payload = json.dumps({"records": records, "keywords": keywords, "topWeibo": top_weibo, "topDouyin": top_douyin}, ensure_ascii=False)
+    payload = json_for_script({"records": records, "keywords": keywords, "topWeibo": top_weibo, "topDouyin": top_douyin})
     path.write_text(build_html(date_str, payload), encoding="utf-8")
     return path
 
 
-def write_source_note(output_dir, date_str, archive_available):
+def write_source_note(output_dir, date_str, archive_available, sources=None):
     archive_line = ARCHIVE_REPO_URL_TEMPLATE.format(date=date_str) if archive_available else "当日微博补充源未获取成功"
-    (output_dir / "数据来源与口径.txt").write_text(
-        f"统计日期：{date_str}（北京时间）\n"
-        f"主数据源：{MONITOR_URL}\n"
-        f"微博补充源：{archive_line}\n"
-        "口径：当天公开历史源出现过至少一次的唯一标题；非平台官方完整日志。\n",
-        encoding="utf-8",
-    )
+    lines = [
+        f"统计日期：{date_str}（北京时间）",
+        f"主数据源：{MONITOR_URL}",
+        f"微博补充源：{archive_line}",
+    ]
+    if sources:
+        lines.append(f"实际抓取来源：{' / '.join(sources)}")
+    if any("降级" in source for source in sources or []):
+        lines.append("降级说明：主监测页不可用时启用平台实时接口，降级数据为抓取时刻实时快照，不代表全天记录流。")
+    lines.append("口径：当天公开历史源出现过至少一次的唯一标题；非平台官方完整日志。")
+    (output_dir / "数据来源与口径.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def validate(df, files, date_str):
-    assert not df.empty, "生成结果为空"
-    assert set(df["平台"]) == {"微博", "抖音"}
-    assert all(df["记录时间"].str.startswith(date_str))
-    assert not df.duplicated(["平台", "标题"]).any()
+    if df.empty:
+        raise ValueError("生成结果为空")
+    if set(df["平台"]) != {"微博", "抖音"}:
+        raise ValueError(f"平台数据不完整：{sorted(set(df['平台']))}")
+    if not df["记录时间"].astype(str).str.startswith(date_str).all():
+        raise ValueError("存在不属于目标日期的记录")
+    if df.duplicated(["平台", "标题"]).any():
+        raise ValueError("存在重复的平台+标题记录")
     for path in files:
-        assert path.exists() and path.stat().st_size > 1000, path
+        if not path.exists() or path.stat().st_size <= 1000:
+            raise ValueError(f"交付物缺失或过小：{path}")
     workbook = load_workbook(files[0], read_only=True)
     workbook.close()
     Document(files[1])
 
 
-def run_pipeline(root=ROOT, date_str=None, fetch_monitor=fetch_monitor_rows, fetch_archive=fetch_weibo_archive):
+class PipelineBusyError(RuntimeError):
+    pass
+
+
+@contextmanager
+def pipeline_lock(root, stale_seconds=1800):
+    lock_dir = Path(root) / "data"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / ".pipeline.lock"
+    acquired = False
+    for _ in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - lock_path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age > stale_seconds:
+                try:
+                    lock_path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            raise PipelineBusyError("已有抓取任务正在运行，请稍后再试")
+        else:
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+    if not acquired:
+        raise PipelineBusyError("已有抓取任务正在运行，请稍后再试")
+    try:
+        yield
+    finally:
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def run_pipeline(root=ROOT, date_str=None, fetch_monitor=None, fetch_archive=None):
     date_str = date_str or get_run_date()
+    with pipeline_lock(root):
+        return _run_pipeline(root, date_str, fetch_monitor, fetch_archive)
+
+
+def _run_pipeline(root, date_str, fetch_monitor, fetch_archive):
     runtime = build_runtime_paths(root, date_str)
     prepare_daily_dirs(runtime)
     work_output_dir = runtime["work_output_dir"]
 
     try:
-        monitor_rows = fetch_monitor(date_str, runtime["raw_dir"])
+        if fetch_monitor is None:
+            monitor_rows = fetch_monitor_with_fallback(date_str, runtime["raw_dir"])
+        else:
+            monitor_rows = fetch_monitor(date_str, runtime["raw_dir"])
         monitor = normalize_monitor_rows(monitor_rows, date_str)
         if monitor.empty:
             raise ValueError(f"{date_str} 无可用微博/抖音实时数据")
 
-        archive = fetch_archive(date_str, runtime["raw_dir"])
+        if fetch_archive is None:
+            archive = fetch_weibo_archive(date_str, runtime["raw_dir"])
+        else:
+            archive = fetch_archive(date_str, runtime["raw_dir"])
         if archive is None or archive.empty:
             archive = empty_archive_frame()
+        fallback_archive = archive_from_fallback_rows(monitor_rows)
+        if not fallback_archive.empty:
+            archive = pd.concat([archive, fallback_archive], ignore_index=True).drop_duplicates("标题", keep="first")
 
         df = enrich(monitor, archive)
+        sources = sorted(str(source) for source in df["主数据源"].dropna().unique())
         hourly, cats = make_charts(df, work_output_dir)
         archive_available = not archive.empty
-        excel = make_excel(df, archive, hourly, cats, work_output_dir, date_str, archive_available)
-        word = make_word(df, archive, work_output_dir, date_str)
+        excel = make_excel(df, archive, hourly, cats, work_output_dir, date_str, archive_available, sources=sources)
+        word = make_word(df, archive, work_output_dir, date_str, sources=sources)
         html = make_html(df, archive, work_output_dir, date_str)
-        write_source_note(work_output_dir, date_str, archive_available)
+        write_source_note(work_output_dir, date_str, archive_available, sources=sources)
         validate(df, [excel, word, html], date_str)
         publish_daily_output(runtime)
     finally:
@@ -696,15 +1011,34 @@ def run_pipeline(root=ROOT, date_str=None, fetch_monitor=fetch_monitor_rows, fet
         "weibo": int((df["平台"] == "微博").sum()),
         "douyin": int((df["平台"] == "抖音").sum()),
         "archive_weibo": len(archive),
+        "sources": sources,
+        "generated_at": format_beijing_time(),
         "output_dir": str(runtime["output_dir"]),
         "raw_dir": str(runtime["raw_dir"]),
         "html": str(final_html),
     }
+    (runtime["output_dir"] / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        from backend.db import save_daily_topics, save_report_summary
+
+        db_path = Path(root) / "data" / "hotsearch.db"
+        save_report_summary(summary, db_path=db_path)
+        save_daily_topics(df, date_str, db_path=db_path)
+    except Exception:
+        logger.warning("写入 SQLite 失败", exc_info=True)
     return summary
 
 
 def main():
-    print(json.dumps(run_pipeline(date_str=parse_run_date_arg()), ensure_ascii=False))
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+    try:
+        summary = run_pipeline(date_str=parse_run_date_arg())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"生成失败：{exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    print(json.dumps(summary, ensure_ascii=False))
 
 
 if __name__ == "__main__":
