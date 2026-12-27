@@ -31,6 +31,24 @@ function Clock() {
   );
 }
 
+function sameRealtime(prev, next) {
+  return (
+    !!prev &&
+    !!next &&
+    prev.updated_at === next.updated_at &&
+    prev.last_success_at === next.last_success_at &&
+    prev.error === next.error &&
+    prev.interval === next.interval
+  );
+}
+
+function sameStatus(prev, next) {
+  if (!prev || !next) return false;
+  const { now: _prevNow, ...prevRest } = prev;
+  const { now: _nextNow, ...nextRest } = next;
+  return JSON.stringify(prevRest) === JSON.stringify(nextRest);
+}
+
 export default function App() {
   const [realtime, setRealtime] = useState(null);
   const [status, setStatus] = useState(null);
@@ -47,7 +65,7 @@ export default function App() {
   async function fetchRealtime() {
     try {
       const data = await apiGet("/api/realtime");
-      setRealtime(data);
+      setRealtime((prev) => (sameRealtime(prev, data) ? prev : data));
       setConnectionError("");
     } catch (e) {
       setConnectionError(e.message);
@@ -56,7 +74,8 @@ export default function App() {
 
   async function fetchStatus() {
     try {
-      setStatus(await apiGet("/api/status"));
+      const data = await apiGet("/api/status");
+      setStatus((prev) => (sameStatus(prev, data) ? prev : data));
     } catch (e) {
       /* keep previous status */
     }
@@ -64,7 +83,8 @@ export default function App() {
 
   async function fetchLogs() {
     try {
-      setLogs(await apiGet("/api/logs"));
+      const data = await apiGet("/api/logs");
+      setLogs((prev) => (JSON.stringify(prev) === JSON.stringify(data) ? prev : data));
     } catch (e) {
       /* ignore */
     }
@@ -105,7 +125,7 @@ export default function App() {
       let latest = null;
       try {
         latest = await apiGet("/api/status");
-        setStatus(latest);
+        setStatus((prev) => (sameStatus(prev, latest) ? prev : latest));
       } catch (e) {
         /* ignore */
       }
@@ -127,10 +147,18 @@ export default function App() {
   const platformStats =
     stats.platforms && stats.platforms.length
       ? stats.platforms
-      : [
-          { name: "微博", count: stats.weibo || 0, share: 0 },
-          { name: "抖音", count: stats.douyin || 0, share: 0 },
-        ].filter((p) => p.count);
+      : (() => {
+          const counts = {};
+          items.forEach((it) => {
+            counts[it.platform] = (counts[it.platform] || 0) + 1;
+          });
+          if (stats.weibo) counts["微博"] = Math.max(counts["微博"] || 0, stats.weibo);
+          if (stats.douyin) counts["抖音"] = Math.max(counts["抖音"] || 0, stats.douyin);
+          const total = stats.total || Object.values(counts).reduce((a, b) => a + b, 0);
+          return Object.entries(counts)
+            .filter(([, count]) => count)
+            .map(([name, count]) => ({ name, count, share: total ? count / total : 0 }));
+        })();
   const platformNames = platformStats.map((p) => p.name);
   const tops = (realtime && realtime.tops) || {};
   const filteredItems = useMemo(() => {
@@ -184,7 +212,9 @@ export default function App() {
     setRefreshing(true);
     try {
       const data = await apiPost("/api/realtime/refresh");
-      if (data.snapshot) setRealtime(data.snapshot);
+      if (data.snapshot) {
+        setRealtime((prev) => (sameRealtime(prev, data.snapshot) ? prev : data.snapshot));
+      }
       setConnectionError("");
     } catch (e) {
       setConnectionError(e.message);

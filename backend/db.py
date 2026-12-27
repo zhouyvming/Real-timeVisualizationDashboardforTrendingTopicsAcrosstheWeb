@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = ROOT / "data" / "hotsearch.db"
 MAX_REALTIME_BATCHES = 500
 PLATFORM_ORDER = ["微博", "抖音", "百度", "头条", "B站"]
+_INITIALIZED_DBS = set()
+_INIT_LOCK = threading.Lock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS realtime_batches (
@@ -93,7 +96,6 @@ def db_session(db_path=DEFAULT_DB_PATH):
     conn = sqlite3.connect(str(path), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     try:
         yield conn
         conn.commit()
@@ -111,11 +113,20 @@ def _ensure_column(conn, table, column, ddl):
 
 
 def init_db(db_path=DEFAULT_DB_PATH):
-    with db_session(db_path) as conn:
-        conn.executescript(SCHEMA)
-        _ensure_column(conn, "realtime_batches", "platform_counts_json", "platform_counts_json TEXT DEFAULT '[]'")
-        _ensure_column(conn, "reports", "platforms_json", "platforms_json TEXT DEFAULT '{}'")
-    return Path(db_path)
+    path = Path(db_path).resolve()
+    key = str(path)
+    if key in _INITIALIZED_DBS and path.exists():
+        return path
+    with _INIT_LOCK:
+        if key in _INITIALIZED_DBS and path.exists():
+            return path
+        with db_session(path) as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(SCHEMA)
+            _ensure_column(conn, "realtime_batches", "platform_counts_json", "platform_counts_json TEXT DEFAULT '[]'")
+            _ensure_column(conn, "reports", "platforms_json", "platforms_json TEXT DEFAULT '{}'")
+        _INITIALIZED_DBS.add(key)
+    return path
 
 
 def _normalize_platform_stats(stats, batch=None):
@@ -346,6 +357,19 @@ def get_report_summaries(db_path=DEFAULT_DB_PATH):
     with db_session(db_path) as conn:
         rows = conn.execute("SELECT * FROM reports ORDER BY date DESC").fetchall()
     return {row["date"]: _report_row_to_summary(row) for row in rows}
+
+
+def get_latest_report_summary(db_path=DEFAULT_DB_PATH):
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        row = conn.execute("SELECT * FROM reports ORDER BY date DESC LIMIT 1").fetchone()
+    return _report_row_to_summary(row) if row is not None else None
+
+
+def count_reports(db_path=DEFAULT_DB_PATH):
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        return conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0]
 
 
 def save_daily_topics(df, date_str, db_path=DEFAULT_DB_PATH):

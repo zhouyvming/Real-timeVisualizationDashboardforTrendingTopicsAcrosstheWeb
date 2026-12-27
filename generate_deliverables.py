@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape, unescape
@@ -68,6 +69,7 @@ MUTED = "67727E"
 PAPER = "#F6F4EF"
 HTML_PAGE_LIMIT = 20
 MAX_MONITOR_PAGES = 200
+MONITOR_FETCH_WORKERS = 4
 RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 1.5
@@ -342,31 +344,54 @@ def parse_total_pages(text):
 def fetch_monitor_rows(date_str, raw_dir, http_get=None):
     http_get = get_http_get(http_get)
     rows = []
-    page = 1
     total_pages = None
-    while page <= MAX_MONITOR_PAGES:
-        url = MONITOR_URL if page == 1 else f"{MONITOR_URL}?page={page}"
+
+    def fetch_page(page_no):
+        url = MONITOR_URL if page_no == 1 else f"{MONITOR_URL}?page={page_no}"
         response = http_get_with_retry(http_get, url, headers=REQUEST_HEADERS)
-        html = response.text
-        (raw_dir / f"vip001_page_{page}.html").write_text(html, encoding="utf-8")
+        return response.text
+
+    def process_page(page_no, html):
+        nonlocal total_pages
+        (raw_dir / f"vip001_page_{page_no}.html").write_text(html, encoding="utf-8")
         if total_pages is None:
             total_pages = parse_total_pages(html)
         page_rows = parse_monitor_page_html(html)
         if not page_rows:
-            break
+            return True
         same_day_rows = [row for row in page_rows if clean_time(row["time"]).startswith(date_str) and platform_for_source(row.get("source"))]
         rows.extend(same_day_rows)
         dates = [clean_time(row["time"])[:10] for row in page_rows if clean_time(row["time"])]
         if dates and max(dates) < date_str:
-            break
-        if total_pages is not None and page >= total_pages:
-            break
+            return True
+        if total_pages is not None and page_no >= total_pages:
+            return True
         if not same_day_rows and dates and min(dates) < date_str:
-            break
+            return True
         if total_pages is None and "下一页" not in html:
-            break
-        logger.info("已抓取 %s 第 %s 页，累计 %s 条", date_str, page, len(rows))
-        page += 1
+            return True
+        logger.info("已抓取 %s 第 %s 页，累计 %s 条", date_str, page_no, len(rows))
+        return False
+
+    with ThreadPoolExecutor(max_workers=MONITOR_FETCH_WORKERS) as executor:
+        pending = {}
+        next_page = 1
+        page = 1
+        while page <= MAX_MONITOR_PAGES:
+            limit = MAX_MONITOR_PAGES if total_pages is None else min(MAX_MONITOR_PAGES, total_pages)
+            window = 1 if page == 1 else MONITOR_FETCH_WORKERS
+            while len(pending) < window and next_page <= limit:
+                pending[next_page] = executor.submit(fetch_page, next_page)
+                next_page += 1
+            if page not in pending:
+                break
+            html = pending.pop(page).result()
+            stop = process_page(page, html)
+            page += 1
+            if stop:
+                for future in pending.values():
+                    future.cancel()
+                break
     if not rows:
         raise ValueError(f"{date_str} 无可用实时热搜数据")
     snapshot_path = raw_dir / "monitor_rows.json"
@@ -571,11 +596,16 @@ REALTIME_FETCHERS = (
 def fetch_all_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
     rows = []
     errors = []
-    for name, fetcher in REALTIME_FETCHERS:
-        try:
-            rows.extend(fetcher(date_str, raw_dir, http_get=http_get, now=now, write_snapshot=write_snapshot))
-        except Exception as exc:
-            errors.append(f"{name}实时接口失败：{exc}")
+    with ThreadPoolExecutor(max_workers=len(REALTIME_FETCHERS)) as executor:
+        futures = [
+            executor.submit(fetcher, date_str, raw_dir, http_get=http_get, now=now, write_snapshot=write_snapshot)
+            for _, fetcher in REALTIME_FETCHERS
+        ]
+        for (name, _), future in zip(REALTIME_FETCHERS, futures):
+            try:
+                rows.extend(future.result())
+            except Exception as exc:
+                errors.append(f"{name}实时接口失败：{exc}")
     return rows, "；".join(errors)
 
 
@@ -640,15 +670,19 @@ def enrich(monitor, archive):
     return result
 
 
-def keyword_counts(df, n=50):
+def keyword_counts_from_titles(titles, n=50):
     jieba.setLogLevel(logging.ERROR)
     counter = Counter()
-    for title in df["标题"]:
-        for word in jieba.lcut(title):
+    for title in titles:
+        for word in jieba.lcut(str(title or "")):
             word = word.strip().replace("#", "")
             if len(word) >= 2 and word not in STOPWORDS and not re.fullmatch(r"[\W_\d]+", word):
                 counter[word] += 1
     return counter.most_common(n)
+
+
+def keyword_counts(df, n=50):
+    return keyword_counts_from_titles(df["标题"], n)
 
 
 def setup_fonts():

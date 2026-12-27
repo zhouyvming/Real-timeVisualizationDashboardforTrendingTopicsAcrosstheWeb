@@ -12,6 +12,7 @@ from generate_deliverables import (
     build_html,
     empty_archive_frame,
     fetch_all_realtime,
+    fetch_monitor_rows,
     fetch_realtime_fallbacks,
     http_get_with_retry,
     json_for_script,
@@ -399,3 +400,62 @@ def test_fetch_all_realtime_parses_multiple_platforms(tmp_path):
     assert by_platform["头条"]["label"] == "热"
     assert by_platform["B站"]["title"] == "B站热词"
     assert by_platform["B站"]["heat"] == 500
+
+
+def _monitor_page_html(date_str, page, total_pages, titles):
+    rows = "".join(
+        f'<article class="hot-row"><span class="source-tag">微</span>'
+        f'<a class="hot-title" href="https://x/{title}">{title}</a>'
+        f'<span class="hot-label">热</span>'
+        f'<div class="captured-at">时间：{date_str} 09:0{idx}:00</div></article>'
+        for idx, title in enumerate(titles)
+    )
+    return f"<div>第 {page} / {total_pages} 页</div>{rows}<a>下一页</a>"
+
+
+def test_fetch_monitor_rows_combines_parallel_pages_in_order(tmp_path):
+    pages = {
+        1: _monitor_page_html("2026-06-15", 1, 3, ["A1", "A2"]),
+        2: _monitor_page_html("2026-06-15", 2, 3, ["B1", "B2"]),
+        3: _monitor_page_html("2026-06-15", 3, 3, ["C1"]),
+    }
+    called = []
+
+    def fake_get(url, timeout=30, headers=None):
+        page = int(url.rsplit("page=", 1)[1]) if "page=" in url else 1
+        called.append(page)
+        return _FakeResponse(text=pages[page])
+
+    rows = fetch_monitor_rows("2026-06-15", tmp_path, http_get=fake_get)
+
+    assert [row["title"] for row in rows] == ["A1", "A2", "B1", "B2", "C1"]
+    assert sorted(called) == [1, 2, 3]
+    assert (tmp_path / "monitor_rows.json").exists()
+    assert (tmp_path / "vip001_page_3.html").exists()
+
+
+def test_fetch_monitor_rows_stops_when_page_is_older_than_target(tmp_path):
+    pages = {
+        1: _monitor_page_html("2026-06-15", 1, 2, ["A1"]),
+        2: _monitor_page_html("2026-06-14", 2, 2, ["OLD"]),
+    }
+
+    def fake_get(url, timeout=30, headers=None):
+        page = int(url.rsplit("page=", 1)[1]) if "page=" in url else 1
+        return _FakeResponse(text=pages[page])
+
+    rows = fetch_monitor_rows("2026-06-15", tmp_path, http_get=fake_get)
+
+    assert [row["title"] for row in rows] == ["A1"]
+
+
+def test_fetch_all_realtime_reports_errors_in_platform_order(tmp_path):
+    def fake_get(url, timeout=30, headers=None):
+        if "weibo.com" in url:
+            return _FakeResponse(payload={"data": {"realtime": [{"word": "微博热词", "num": 100, "realpos": 1}]}})
+        raise RuntimeError("boom")
+
+    rows, errors = fetch_all_realtime("2026-06-15", tmp_path, http_get=fake_get, write_snapshot=False)
+
+    assert [row["title"] for row in rows] == ["微博热词"]
+    assert errors == "；".join(f"{name}实时接口失败：boom" for name in ("抖音", "百度", "头条", "B站"))

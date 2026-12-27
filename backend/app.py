@@ -1,7 +1,8 @@
 import argparse
-import json
+import copy
 import logging
 import mimetypes
+import os
 import re
 import sys
 import threading
@@ -13,7 +14,6 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-import pandas as pd
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -114,8 +114,7 @@ def build_realtime_snapshot(rows, errors="", interval=60):
 
     keywords = []
     try:
-        frame = pd.DataFrame({"标题": [item["title"] for item in items]})
-        keywords = g.keyword_counts(frame, 40)
+        keywords = g.keyword_counts_from_titles([item["title"] for item in items], 40)
     except Exception:
         keywords = []
 
@@ -183,6 +182,7 @@ class RealtimeCollector:
         try:
             stored = store.get_latest_snapshot(self.db_path)
             if stored:
+                stored["interval"] = self.interval
                 self._snapshot = stored
         except Exception:
             logger.warning("读取 SQLite 实时快照失败", exc_info=True)
@@ -223,7 +223,7 @@ class RealtimeCollector:
 
     def snapshot(self):
         with self._lock:
-            return json.loads(json.dumps(self._snapshot, ensure_ascii=False))
+            return copy.deepcopy(self._snapshot)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -393,8 +393,20 @@ def list_history(root=ROOT, db_path=None):
 
 def tail_file(path, max_lines=120):
     try:
-        lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
-        return lines[-max_lines:]
+        with Path(path).open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            pos = fh.tell()
+            chunks = []
+            newlines = 0
+            while pos > 0 and newlines <= max_lines:
+                size = min(64 * 1024, pos)
+                pos -= size
+                fh.seek(pos)
+                chunk = fh.read(size)
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
+        text = b"".join(reversed(chunks)).decode("utf-8", errors="replace")
+        return text.splitlines()[-max_lines:]
     except Exception:
         return []
 
@@ -483,14 +495,24 @@ def create_app(
 
     @app.get("/api/status")
     def status():
-        history = list_history(root, db_path)
+        latest_summary = store.get_latest_report_summary(db_path)
+        latest = None
+        if latest_summary:
+            latest = {
+                "date": latest_summary["date"],
+                "summary": latest_summary,
+                "files": [
+                    {"name": item["name"], "ext": item["ext"], "size": item["size"], "url": item["url"]}
+                    for item in store.list_report_files(latest_summary["date"], db_path)
+                ],
+            }
         return {
             "now": g.format_beijing_time(),
             "root": str(root),
             "runner": runner.status(),
             "auto_archive": auto_scheduler.status(),
-            "latest": history[0] if history else None,
-            "history_count": len(history),
+            "latest": latest,
+            "history_count": store.count_reports(db_path),
             "database": {"path": str(db_path), **store.get_db_stats(db_path)},
         }
 
@@ -551,7 +573,12 @@ def create_app(
     return app
 
 
-app = create_app()
+def __getattr__(name):
+    if name == "app":
+        app_instance = create_app()
+        globals()["app"] = app_instance
+        return app_instance
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main(argv=None):

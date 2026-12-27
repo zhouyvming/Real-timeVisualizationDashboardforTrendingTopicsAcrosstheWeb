@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -164,6 +165,11 @@ def test_dashboard_http_endpoints(tmp_path):
         payload = response.json()
         assert "auto_archive" in payload
         assert "schedule" not in payload
+        assert payload["history_count"] == 1
+        assert payload["latest"]["date"] == "2026-06-15"
+        assert payload["latest"]["files"] == [
+            {"name": "report.html", "ext": "html", "size": len("<h1>ok</h1>"), "url": "/files/2026-06-15/report.html"}
+        ]
 
         response = client.post("/api/auto-archive", json={"minutes": 15})
         assert response.status_code == 200
@@ -270,3 +276,33 @@ def test_build_realtime_snapshot_supports_multiple_platforms():
     assert snapshot["stats"]["total"] == 3
     assert snapshot["stats"]["weibo"] == 1
     assert snapshot["stats"]["douyin"] == 0
+
+
+def test_tail_file_reads_only_last_lines(tmp_path):
+    log_path = tmp_path / "app.log"
+    lines = [f"line-{i:04d}" for i in range(5000)] + ["最后一行"]
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    tailed = backend_app.tail_file(log_path, max_lines=120)
+
+    assert len(tailed) == 120
+    assert tailed[0] == "line-4881"
+    assert tailed[-1] == "最后一行"
+    assert backend_app.tail_file(tmp_path / "missing.log") == []
+
+
+def test_init_db_recovers_when_database_file_removed(tmp_path):
+    from backend import db as store
+
+    db_path = tmp_path / "data" / "hotsearch.db"
+    store.init_db(db_path)
+    assert db_path.exists()
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(db_path) + suffix)
+        if candidate.exists():
+            candidate.unlink()
+
+    store.init_db(db_path)
+
+    assert db_path.exists()
+    assert store.get_db_stats(db_path)["reports"] == 0

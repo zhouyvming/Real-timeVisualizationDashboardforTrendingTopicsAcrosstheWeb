@@ -119,7 +119,7 @@ python generate_deliverables.py 2026-06-17
 **终端 1：启动后端（FastAPI，端口 8000）**
 
 ```powershell
-cd "i:\CursorProject\Weibo+Douyin热点爬取分析可视化"
+cd "I:\CursorProject\Real-timeVisualizationDashboardforTrendingTopicsAcrosstheWeb"
 npm run dev:backend
 ```
 
@@ -129,7 +129,7 @@ npm run dev:backend
 **终端 2：启动前端（Vite + React，端口 5173）**
 
 ```powershell
-cd "i:\CursorProject\Weibo+Douyin热点爬取分析可视化"
+cd "I:\CursorProject\Real-timeVisualizationDashboardforTrendingTopicsAcrosstheWeb"
 npm run dev:frontend
 ```
 
@@ -238,12 +238,17 @@ python -m backend.app --archive-interval 10   # 修改运行期自动归档间�
 
 ## 查看 HTML 大屏
 
+- 实时大屏：启动前后端后访问 **http://127.0.0.1:5173/**。
+- 离线日报大屏：`generate_deliverables.py` 每天生成的 `{日期}_全网热搜可视化大屏.html` 保存在 SQLite 的 `report_files` 表中（不会写到本地 `output/` 目录）。
+  - 启动后端后，通过 `http://127.0.0.1:8000/files/{日期}/{日期}_全网热搜可视化大屏.html` 直接在浏览器打开（经前端启动时也可使用 `http://127.0.0.1:5173/files/...`）。
+  - 需要本地文件时，可从 SQLite 的 `report_files` 表导出该条记录。
+
 ## 运行测试
 
 如果你想验证脚本逻辑，可以在激活虚拟环境后执行：
 
 ```powershell
-python -m pytest tests/test_generate_deliverables.py -q
+python -m pytest tests -q
 ```
 
 ## 常见问题
