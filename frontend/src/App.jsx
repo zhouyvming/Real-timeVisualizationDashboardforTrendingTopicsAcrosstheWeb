@@ -11,7 +11,6 @@ import {
   WordCloud,
   RealtimeTable,
   SchedulePanel,
-  HistoryPanel,
   LogsPanel,
 } from "./components.jsx";
 
@@ -35,7 +34,6 @@ function Clock() {
 export default function App() {
   const [realtime, setRealtime] = useState(null);
   const [status, setStatus] = useState(null);
-  const [history, setHistory] = useState([]);
   const [logs, setLogs] = useState({ live: [], file: [] });
   const [search, setSearch] = useState("");
   const [platform, setPlatform] = useState("");
@@ -64,15 +62,6 @@ export default function App() {
     }
   }
 
-  async function fetchHistory() {
-    try {
-      const data = await apiGet("/api/history");
-      setHistory(data.items || []);
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
   async function fetchLogs() {
     try {
       setLogs(await apiGet("/api/logs"));
@@ -84,7 +73,6 @@ export default function App() {
   useEffect(() => {
     fetchRealtime();
     fetchStatus();
-    fetchHistory();
     fetchLogs();
     const t1 = setInterval(() => {
       if (!document.hidden) fetchRealtime();
@@ -125,7 +113,6 @@ export default function App() {
       if (latest && latest.runner && !latest.runner.running) {
         clearInterval(runnerTimer.current);
         runnerTimer.current = null;
-        fetchHistory();
         fetchLogs();
       }
     }, 2000);
@@ -392,11 +379,6 @@ export default function App() {
             onToggle={() => handleSchedule("toggle")}
             onRun={handleRun}
           />
-          <Panel title="历史交付物" en="ARCHIVE" className="history-panel">
-            <div className="history-list">
-              <HistoryPanel history={history} />
-            </div>
-          </Panel>
           <Panel title="运行日志" en="SYSTEM LOG" className="logs-panel">
             <LogsPanel logs={logs} />
           </Panel>

@@ -430,40 +430,9 @@ export function SchedulePanel({
   );
 }
 
-export function HistoryPanel({ history }) {
-  const items = (history || []).slice(0, 16);
-  if (!items.length) return <div className="empty">暂无历史报告</div>;
-  return items.map((entry) => {
-    const summary = entry.summary || {};
-    const fileBtns = (entry.files || [])
-      .filter((f) => ["html", "xlsx", "docx"].includes(f.ext))
-      .map((f) => {
-        const label = f.ext === "html" ? "大屏" : f.ext === "xlsx" ? "Excel" : "Word";
-        return (
-          <a key={f.name} className={`file-btn ${f.ext}`} href={f.url} target="_blank" rel="noopener noreferrer">
-            {label}
-          </a>
-        );
-      });
-    const platformCounts = summary.platforms || {};
-    const platformText = Object.keys(platformCounts).length
-      ? Object.entries(platformCounts).map(([name, count]) => `${name} ${count}`).join(" / ")
-      : `微博 ${summary.weibo ?? "—"} / 抖音 ${summary.douyin ?? "—"}`;
-    const meta = summary.rows != null ? `去重 ${summary.rows} 条 · ${platformText}` : "历史交付物";
-    return (
-      <div className="history-item" key={entry.date}>
-        <div>
-          <b>{entry.date}</b>
-          <small>{meta}</small>
-        </div>
-        <div className="file-btns">{fileBtns}</div>
-      </div>
-    );
-  });
-}
-
 export function LogsPanel({ logs }) {
   const fileLines = (logs && logs.file) || [];
-  const lines = fileLines.length ? fileLines.slice(-80) : (logs && logs.live) || [];
+  const source = fileLines.length ? fileLines.slice(-80) : ((logs && logs.live) || []).slice(-80);
+  const lines = [...source].reverse();
   return <pre className="logs">{lines.length ? lines.join("\n") : "暂无日志"}</pre>;
 }
