@@ -5,7 +5,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-import dashboard_server
+import backend.app as backend_app
 import generate_deliverables as g
 from backend.app import AutoArchiveScheduler
 
@@ -77,7 +77,7 @@ def test_realtime_collector_builds_snapshot_and_keeps_last_good_data(tmp_path):
             return rows, ""
         raise RuntimeError("network down")
 
-    collector = dashboard_server.RealtimeCollector(interval=60, root=tmp_path, fetcher=fetcher)
+    collector = backend_app.RealtimeCollector(interval=60, root=tmp_path, fetcher=fetcher)
 
     assert collector.refresh() is True
     snapshot = collector.snapshot()
@@ -95,26 +95,46 @@ def test_realtime_collector_builds_snapshot_and_keeps_last_good_data(tmp_path):
 
 
 def test_list_history_reads_summary_and_files(tmp_path):
-    date_dir = tmp_path / "output" / "2026-06-15"
-    date_dir.mkdir(parents=True)
-    (date_dir / "summary.json").write_text(json.dumps({"date": "2026-06-15", "rows": 10}), encoding="utf-8")
-    (date_dir / "2026-06-15_微博抖音热搜可视化大屏.html").write_text("<html></html>", encoding="utf-8")
-    (date_dir / "数据来源与口径.txt").write_text("note", encoding="utf-8")
+    from backend import db as store
 
-    entries = dashboard_server.list_history(tmp_path)
+    db_path = tmp_path / "data" / "hotsearch.db"
+    store.save_report_summary(
+        {
+            "date": "2026-06-15",
+            "rows": 10,
+            "weibo": 6,
+            "douyin": 4,
+            "archive_weibo": 1,
+            "sources": ["全网热搜监测页"],
+            "generated_at": "2026-06-15 10:00:00",
+            "html": "report.html",
+        },
+        db_path=db_path,
+    )
+    report_file = tmp_path / "report.html"
+    report_file.write_text("<html></html>", encoding="utf-8")
+    note_file = tmp_path / "数据来源与口径.txt"
+    note_file.write_text("note", encoding="utf-8")
+    store.save_report_files("2026-06-15", [report_file, note_file], db_path=db_path)
+
+    entries = backend_app.list_history(tmp_path)
 
     assert len(entries) == 1
     assert entries[0]["date"] == "2026-06-15"
     assert entries[0]["summary"]["rows"] == 10
     names = [item["name"] for item in entries[0]["files"]]
-    assert "2026-06-15_微博抖音热搜可视化大屏.html" in names
+    assert "report.html" in names
     assert all(item["url"].startswith("/files/2026-06-15/") for item in entries[0]["files"])
 
 
 def test_dashboard_http_endpoints(tmp_path):
-    date_dir = tmp_path / "output" / "2026-06-15"
-    date_dir.mkdir(parents=True)
-    (date_dir / "report.html").write_text("<h1>ok</h1>", encoding="utf-8")
+    from backend import db as store
+
+    db_path = tmp_path / "data" / "hotsearch.db"
+    report_file = tmp_path / "report.html"
+    report_file.write_text("<h1>ok</h1>", encoding="utf-8")
+    store.save_report_summary({"date": "2026-06-15", "rows": 1, "weibo": 1, "douyin": 0, "html": "report.html"}, db_path=db_path)
+    store.save_report_files("2026-06-15", [report_file], db_path=db_path)
 
     class FakeCollector:
         def snapshot(self):
@@ -124,11 +144,11 @@ def test_dashboard_http_endpoints(tmp_path):
             return True
 
     runner = _FakeRunner()
-    app = dashboard_server.create_app(
+    app = backend_app.create_app(
         root=tmp_path,
         collector=FakeCollector(),
         runner=runner,
-        log_handler=dashboard_server.MemoryLogHandler(),
+        log_handler=backend_app.MemoryLogHandler(),
         start_collector=False,
     )
     with TestClient(app) as client:
@@ -211,7 +231,7 @@ def test_realtime_collector_persists_snapshot_to_sqlite(tmp_path):
         {"source": "微", "title": "微博A", "link": "https://x/a", "time": "时间：2026-06-15 10:00:00", "label": "热", "heat": 100, "rank": 1},
         {"source": "抖", "title": "抖音B", "link": "https://x/b", "time": "时间：2026-06-15 10:00:00", "label": "", "heat": 200, "rank": None},
     ]
-    collector = dashboard_server.RealtimeCollector(interval=60, root=tmp_path, fetcher=lambda: (rows, ""))
+    collector = backend_app.RealtimeCollector(interval=60, root=tmp_path, fetcher=lambda: (rows, ""))
 
     assert collector.refresh() is True
     db_path = tmp_path / "data" / "hotsearch.db"
@@ -222,7 +242,7 @@ def test_realtime_collector_persists_snapshot_to_sqlite(tmp_path):
 
 
 def test_run_pipeline_rejects_concurrent_run(tmp_path):
-    lock_dir = tmp_path / "data"
+    lock_dir = tmp_path / "logs"
     lock_dir.mkdir(parents=True)
     (lock_dir / ".pipeline.lock").write_text(str(os.getpid()), encoding="utf-8")
 

@@ -17,7 +17,7 @@ import pandas as pd
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 import generate_deliverables as g
@@ -170,8 +170,7 @@ class RealtimeCollector:
             logger.warning("读取 SQLite 实时快照失败", exc_info=True)
 
     def _default_fetch(self):
-        raw_dir = self.root / "data" / "realtime"
-        raw_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir = self.root / "data"
         date_str = g.get_run_date()
         rows = []
         errors = []
@@ -367,40 +366,16 @@ def list_history(root=ROOT, db_path=None):
     db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
     store.init_db(db_path)
     summaries = store.get_report_summaries(db_path)
-    output_root = root / "output"
-    dates = set(summaries.keys())
-    if output_root.exists():
-        for date_dir in output_root.iterdir():
-            if date_dir.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_dir.name):
-                dates.add(date_dir.name)
+    files_by_date = store.get_report_files_by_date(db_path)
     entries = []
-    for date_str in sorted(dates, reverse=True):
-        date_dir = output_root / date_str
-        summary = summaries.get(date_str)
-        if not summary:
-            summary_path = date_dir / "summary.json"
-            if summary_path.exists():
-                try:
-                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-                except Exception:
-                    summary = {}
-        files = []
-        if date_dir.exists():
-            for file_path in sorted(date_dir.iterdir()):
-                if not file_path.is_file():
-                    continue
-                ext = file_path.suffix.lower().lstrip(".")
-                if ext not in {"html", "xlsx", "docx", "txt"}:
-                    continue
-                files.append(
-                    {
-                        "name": file_path.name,
-                        "ext": ext,
-                        "size": file_path.stat().st_size,
-                        "url": f"/files/{date_str}/{quote(file_path.name)}",
-                    }
-                )
-        entries.append({"date": date_str, "summary": summary or {}, "files": files})
+    for date_str in sorted(summaries.keys(), reverse=True):
+        entries.append(
+            {
+                "date": date_str,
+                "summary": summaries[date_str],
+                "files": files_by_date.get(date_str, []),
+            }
+        )
     return entries
 
 
@@ -439,10 +414,6 @@ def create_app(
     root = Path(root)
     db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
     store.init_db(db_path)
-    try:
-        store.sync_reports_from_output(root, db_path=db_path)
-    except Exception:
-        logger.warning("同步历史报告到 SQLite 失败", exc_info=True)
     collector = collector or RealtimeCollector(root=root, db_path=db_path)
     runner = runner or ReportRunner(root=root)
     log_handler = log_handler or LOG_BUFFER
@@ -552,9 +523,8 @@ def create_app(
             or "\\" in filename
         ):
             return _error("not found", 404)
-        base = (root / "output" / date_str).resolve()
-        target = (base / filename).resolve()
-        if target.parent != base or not target.is_file():
+        record = store.get_report_file(date_str, filename, db_path=db_path)
+        if record is None:
             return _error("not found", 404)
         media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         if filename.endswith(".html"):
@@ -564,7 +534,7 @@ def create_app(
         headers = {"Cache-Control": "no-store"}
         if filename.endswith((".xlsx", ".docx")):
             headers["Content-Disposition"] = f'attachment; filename="{quote(filename)}"'
-        return FileResponse(target, media_type=media_type, headers=headers)
+        return Response(content=record["content"], media_type=media_type, headers=headers)
 
     return app
 

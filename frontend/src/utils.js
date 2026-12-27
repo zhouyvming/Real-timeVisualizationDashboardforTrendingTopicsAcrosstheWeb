@@ -11,11 +11,3 @@ export const safeUrl = (u) => {
   const s = String(u || "").trim();
   return /^https?:\/\//i.test(s) ? s : "#";
 };
-
-export const parseIntervalMinutes = (sc) => {
-  const text = String((sc && sc.repeat) || "");
-  const h = text.match(/(\d+)\s*小时/) || text.match(/(\d+)\s*hour/i);
-  const m = text.match(/(\d+)\s*分钟/) || text.match(/(\d+)\s*minute/i);
-  if (h || m) return (h ? Number(h[1]) * 60 : 0) + (m ? Number(m[1]) : 0);
-  return 0;
-};

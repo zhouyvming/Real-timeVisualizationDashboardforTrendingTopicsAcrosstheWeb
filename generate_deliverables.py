@@ -2,8 +2,8 @@ import json
 import logging
 import os
 import re
-import shutil
 import sys
+import tempfile
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -111,47 +111,6 @@ def parse_run_date_arg(argv=None):
     if parsed.strftime("%Y-%m-%d") != date_str:
         raise SystemExit(USAGE)
     return date_str
-
-
-def build_runtime_paths(root, date_str):
-    output_root = root / "output"
-    return {
-        "root": root,
-        "date": date_str,
-        "output_dir": output_root / date_str,
-        "work_output_dir": output_root / f".{date_str}.tmp",
-        "raw_dir": root / "data" / "raw" / date_str,
-    }
-
-
-def prepare_daily_dirs(runtime):
-    work_output_dir = runtime["work_output_dir"]
-    raw_dir = runtime["raw_dir"]
-    if work_output_dir.exists():
-        shutil.rmtree(work_output_dir)
-    work_output_dir.mkdir(parents=True, exist_ok=True)
-    raw_dir.mkdir(parents=True, exist_ok=True)
-
-
-def publish_daily_output(runtime):
-    output_dir = runtime["output_dir"]
-    work_output_dir = runtime["work_output_dir"]
-    backup_dir = output_dir.parent / f".{runtime['date']}.backup"
-
-    if backup_dir.exists():
-        shutil.rmtree(backup_dir)
-    if output_dir.exists():
-        shutil.move(str(output_dir), str(backup_dir))
-
-    try:
-        shutil.move(str(work_output_dir), str(output_dir))
-    except Exception:
-        if backup_dir.exists() and not output_dir.exists():
-            shutil.move(str(backup_dir), str(output_dir))
-        raise
-    else:
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir)
 
 
 def category_for(title):
@@ -900,7 +859,9 @@ def write_source_note(output_dir, date_str, archive_available, sources=None):
     if any("降级" in source for source in sources or []):
         lines.append("降级说明：主监测页不可用时启用平台实时接口，降级数据为抓取时刻实时快照，不代表全天记录流。")
     lines.append("口径：当天公开历史源出现过至少一次的唯一标题；非平台官方完整日志。")
-    (output_dir / "数据来源与口径.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path = output_dir / "数据来源与口径.txt"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 def validate(df, files, date_str):
@@ -957,7 +918,7 @@ def _pid_alive(pid):
 
 @contextmanager
 def pipeline_lock(root, stale_seconds=1800):
-    lock_dir = Path(root) / "data"
+    lock_dir = Path(root) / "logs"
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / ".pipeline.lock"
     acquired = False
@@ -1007,23 +968,25 @@ def run_pipeline(root=ROOT, date_str=None, fetch_monitor=None, fetch_archive=Non
 
 
 def _run_pipeline(root, date_str, fetch_monitor, fetch_archive):
-    runtime = build_runtime_paths(root, date_str)
-    prepare_daily_dirs(runtime)
-    work_output_dir = runtime["work_output_dir"]
+    with tempfile.TemporaryDirectory(prefix=f"hotsearch_{date_str}_") as temp_dir:
+        work_root = Path(temp_dir)
+        work_output_dir = work_root / "output"
+        raw_dir = work_root / "raw"
+        work_output_dir.mkdir(parents=True, exist_ok=True)
+        raw_dir.mkdir(parents=True, exist_ok=True)
 
-    try:
         if fetch_monitor is None:
-            monitor_rows = fetch_monitor_with_fallback(date_str, runtime["raw_dir"])
+            monitor_rows = fetch_monitor_with_fallback(date_str, raw_dir)
         else:
-            monitor_rows = fetch_monitor(date_str, runtime["raw_dir"])
+            monitor_rows = fetch_monitor(date_str, raw_dir)
         monitor = normalize_monitor_rows(monitor_rows, date_str)
         if monitor.empty:
             raise ValueError(f"{date_str} 无可用微博/抖音实时数据")
 
         if fetch_archive is None:
-            archive = fetch_weibo_archive(date_str, runtime["raw_dir"])
+            archive = fetch_weibo_archive(date_str, raw_dir)
         else:
-            archive = fetch_archive(date_str, runtime["raw_dir"])
+            archive = fetch_archive(date_str, raw_dir)
         if archive is None or archive.empty:
             archive = empty_archive_frame()
         fallback_archive = archive_from_fallback_rows(monitor_rows)
@@ -1037,35 +1000,28 @@ def _run_pipeline(root, date_str, fetch_monitor, fetch_archive):
         excel = make_excel(df, archive, hourly, cats, work_output_dir, date_str, archive_available, sources=sources)
         word = make_word(df, archive, work_output_dir, date_str, sources=sources)
         html = make_html(df, archive, work_output_dir, date_str)
-        write_source_note(work_output_dir, date_str, archive_available, sources=sources)
+        note = write_source_note(work_output_dir, date_str, archive_available, sources=sources)
         validate(df, [excel, word, html], date_str)
-        publish_daily_output(runtime)
-    finally:
-        if work_output_dir.exists():
-            shutil.rmtree(work_output_dir)
 
-    final_html = runtime["output_dir"] / html.name
-    summary = {
-        "date": date_str,
-        "rows": len(df),
-        "weibo": int((df["平台"] == "微博").sum()),
-        "douyin": int((df["平台"] == "抖音").sum()),
-        "archive_weibo": len(archive),
-        "sources": sources,
-        "generated_at": format_beijing_time(),
-        "output_dir": str(runtime["output_dir"]),
-        "raw_dir": str(runtime["raw_dir"]),
-        "html": str(final_html),
-    }
-    (runtime["output_dir"] / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    try:
-        from backend.db import save_daily_topics, save_report_summary
+        summary = {
+            "date": date_str,
+            "rows": len(df),
+            "weibo": int((df["平台"] == "微博").sum()),
+            "douyin": int((df["平台"] == "抖音").sum()),
+            "archive_weibo": len(archive),
+            "sources": sources,
+            "generated_at": format_beijing_time(),
+            "html": html.name,
+        }
+        try:
+            from backend.db import save_daily_topics, save_report_files, save_report_summary
 
-        db_path = Path(root) / "data" / "hotsearch.db"
-        save_report_summary(summary, db_path=db_path)
-        save_daily_topics(df, date_str, db_path=db_path)
-    except Exception:
-        logger.warning("写入 SQLite 失败", exc_info=True)
+            db_path = Path(root) / "data" / "hotsearch.db"
+            save_report_summary(summary, db_path=db_path)
+            save_daily_topics(df, date_str, db_path=db_path)
+            save_report_files(date_str, [excel, word, html, note], db_path=db_path)
+        except Exception:
+            logger.warning("写入 SQLite 失败", exc_info=True)
     return summary
 
 

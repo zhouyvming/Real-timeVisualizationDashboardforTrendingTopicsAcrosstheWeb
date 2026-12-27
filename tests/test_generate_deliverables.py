@@ -10,7 +10,6 @@ from generate_deliverables import (
     FALLBACK_WEIBO_SOURCE,
     archive_from_fallback_rows,
     build_html,
-    build_runtime_paths,
     empty_archive_frame,
     fetch_realtime_fallbacks,
     http_get_with_retry,
@@ -20,7 +19,6 @@ from generate_deliverables import (
     parse_run_date_arg,
     parse_total_pages,
     parse_weibo_archive_text,
-    prepare_daily_dirs,
     run_pipeline,
 )
 
@@ -37,13 +35,6 @@ class _FakeResponse:
     def raise_for_status(self):
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
-
-
-def test_build_runtime_paths_uses_date_subdirectories(tmp_path):
-    runtime = build_runtime_paths(tmp_path, "2026-06-15")
-    assert runtime["date"] == "2026-06-15"
-    assert runtime["output_dir"] == tmp_path / "output" / "2026-06-15"
-    assert runtime["raw_dir"] == tmp_path / "data" / "raw" / "2026-06-15"
 
 
 def test_parse_run_date_arg_accepts_optional_date():
@@ -74,19 +65,6 @@ def test_normalize_monitor_rows_filters_date_and_platform():
     assert list(df["平台"]) == ["微博", "抖音"]
     assert list(df["标题"]) == ["A", "B"]
     assert list(df["标签"]) == ["新", "无"]
-
-
-def test_prepare_daily_dirs_preserves_existing_output_until_publish(tmp_path):
-    runtime = build_runtime_paths(tmp_path, "2026-06-15")
-    runtime["output_dir"].mkdir(parents=True)
-    (runtime["output_dir"] / "old.txt").write_text("old", encoding="utf-8")
-
-    prepare_daily_dirs(runtime)
-
-    assert runtime["output_dir"].exists()
-    assert runtime["raw_dir"].exists()
-    assert (runtime["output_dir"] / "old.txt").read_text(encoding="utf-8") == "old"
-    assert runtime["work_output_dir"].exists()
 
 
 def test_parse_weibo_archive_text_extracts_rows():
@@ -139,48 +117,54 @@ def test_run_pipeline_generates_outputs_with_injected_fetchers(tmp_path):
         fetch_archive=fake_fetch_archive,
     )
 
-    output_dir = tmp_path / "output" / "2026-06-15"
-    raw_dir = tmp_path / "data" / "raw" / "2026-06-15"
-
     assert result["rows"] == 2
-    assert output_dir.exists()
-    assert raw_dir.exists()
-    html_path = output_dir / "2026-06-15_微博抖音热搜可视化大屏.html"
-    assert html_path.exists()
-    html = html_path.read_text(encoding="utf-8")
-    assert ".categories-panel{grid-area:categories;display:flex;flex-direction:column}" in html
-    assert "#categories{display:grid;grid-auto-rows:minmax(52px,1fr);flex:1}" in html
-    assert (raw_dir / "monitor.json").exists()
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "data" / "raw").exists()
     db_path = tmp_path / "data" / "hotsearch.db"
     assert db_path.exists()
-    from backend.db import get_db_stats, get_report_summaries
+    from backend.db import get_db_stats, get_report_file, get_report_summaries, list_report_files
 
     db_stats = get_db_stats(db_path)
     assert db_stats["reports"] == 1
     assert db_stats["daily_topics"] == 2
+    assert db_stats["report_files"] == 4
     assert get_report_summaries(db_path)["2026-06-15"]["rows"] == 2
+    files = list_report_files("2026-06-15", db_path=db_path)
+    assert {"html", "xlsx", "docx", "txt"} <= {item["ext"] for item in files}
+    html_record = get_report_file("2026-06-15", "2026-06-15_微博抖音热搜可视化大屏.html", db_path=db_path)
+    assert html_record is not None
+    html = html_record["content"].decode("utf-8")
+    assert ".categories-panel{grid-area:categories;display:flex;flex-direction:column}" in html
+    assert "#categories{display:grid;grid-auto-rows:minmax(52px,1fr);flex:1}" in html
 
 
-def test_run_pipeline_preserves_existing_output_when_fetch_fails(tmp_path):
-    output_dir = tmp_path / "output" / "2026-06-15"
-    output_dir.mkdir(parents=True)
-    (output_dir / "existing.html").write_text("existing", encoding="utf-8")
+def test_run_pipeline_preserves_existing_data_when_fetch_fails(tmp_path):
+    def ok_fetch_monitor(date_str, raw_dir):
+        return [
+            {"source": "微", "title": "微博A", "link": "https://x/a", "time": f"时间：{date_str} 08:00:00", "label": ""},
+            {"source": "抖", "title": "抖音B", "link": "https://x/b", "time": f"时间：{date_str} 09:00:00", "label": ""},
+        ]
+
+    run_pipeline(root=tmp_path, date_str="2026-06-15", fetch_monitor=ok_fetch_monitor, fetch_archive=lambda d, r: None)
+    from backend.db import get_db_stats, get_report_file, get_report_summaries
+
+    db_path = tmp_path / "data" / "hotsearch.db"
+    before_summary = get_report_summaries(db_path)["2026-06-15"]
+    before_stats = get_db_stats(db_path)
 
     def failing_fetch_monitor(date_str, raw_dir):
         raise RuntimeError("network unavailable")
 
     try:
-        run_pipeline(
-            root=tmp_path,
-            date_str="2026-06-15",
-            fetch_monitor=failing_fetch_monitor,
-        )
+        run_pipeline(root=tmp_path, date_str="2026-06-15", fetch_monitor=failing_fetch_monitor)
     except RuntimeError:
         pass
     else:
         raise AssertionError("run_pipeline should propagate the fetch failure")
 
-    assert (output_dir / "existing.html").read_text(encoding="utf-8") == "existing"
+    assert get_report_summaries(db_path)["2026-06-15"] == before_summary
+    assert get_db_stats(db_path) == before_stats
+    assert get_report_file("2026-06-15", "2026-06-15_微博抖音热搜可视化大屏.html", db_path=db_path) is not None
 
 
 def test_parse_run_date_arg_help(capsys):
@@ -371,5 +355,8 @@ def test_run_pipeline_uses_fallback_heat_when_archive_missing(tmp_path):
 
     assert result["archive_weibo"] == 1
     assert FALLBACK_WEIBO_SOURCE in result["sources"]
-    note = (tmp_path / "output" / "2026-06-15" / "数据来源与口径.txt").read_text(encoding="utf-8")
-    assert "降级说明" in note
+    from backend.db import get_report_file
+
+    note_record = get_report_file("2026-06-15", "数据来源与口径.txt", db_path=tmp_path / "data" / "hotsearch.db")
+    assert note_record is not None
+    assert "降级说明" in note_record["content"].decode("utf-8")

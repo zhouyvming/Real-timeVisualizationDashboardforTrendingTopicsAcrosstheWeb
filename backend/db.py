@@ -1,7 +1,9 @@
 import json
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -68,6 +70,16 @@ CREATE TABLE IF NOT EXISTS daily_topics (
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_topics_date ON daily_topics(date);
+
+CREATE TABLE IF NOT EXISTS report_files (
+    date TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    size INTEGER DEFAULT 0,
+    content BLOB NOT NULL,
+    created_at TEXT DEFAULT '',
+    PRIMARY KEY (date, filename)
+);
 """
 
 
@@ -279,6 +291,77 @@ def save_daily_topics(df, date_str, db_path=DEFAULT_DB_PATH):
     return len(records)
 
 
+def save_report_files(date_str, file_paths, db_path=DEFAULT_DB_PATH):
+    init_db(db_path)
+    rows = []
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for file_path in file_paths:
+        path = Path(file_path)
+        if not path.is_file():
+            continue
+        content = path.read_bytes()
+        rows.append(
+            (
+                str(date_str),
+                path.name,
+                path.suffix.lower().lstrip("."),
+                len(content),
+                sqlite3.Binary(content),
+                created_at,
+            )
+        )
+    with db_session(db_path) as conn:
+        conn.execute("DELETE FROM report_files WHERE date = ?", (str(date_str),))
+        conn.executemany(
+            "INSERT INTO report_files(date, filename, ext, size, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+    return len(rows)
+
+
+def list_report_files(date_str=None, db_path=DEFAULT_DB_PATH):
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        if date_str:
+            rows = conn.execute(
+                "SELECT date, filename, ext, size FROM report_files WHERE date = ? ORDER BY filename",
+                (str(date_str),),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT date, filename, ext, size FROM report_files ORDER BY date DESC, filename").fetchall()
+    return [
+        {
+            "date": row["date"],
+            "name": row["filename"],
+            "ext": row["ext"],
+            "size": row["size"],
+            "url": f"/files/{row['date']}/{quote(row['filename'])}",
+        }
+        for row in rows
+    ]
+
+
+def get_report_files_by_date(db_path=DEFAULT_DB_PATH):
+    grouped = {}
+    for item in list_report_files(None, db_path):
+        grouped.setdefault(item["date"], []).append(
+            {"name": item["name"], "ext": item["ext"], "size": item["size"], "url": item["url"]}
+        )
+    return grouped
+
+
+def get_report_file(date_str, filename, db_path=DEFAULT_DB_PATH):
+    init_db(db_path)
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT filename, ext, content FROM report_files WHERE date = ? AND filename = ?",
+            (str(date_str), str(filename)),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"name": row["filename"], "ext": row["ext"], "content": bytes(row["content"])}
+
+
 def get_db_stats(db_path=DEFAULT_DB_PATH):
     init_db(db_path)
     with db_session(db_path) as conn:
@@ -287,27 +370,5 @@ def get_db_stats(db_path=DEFAULT_DB_PATH):
             "realtime_items": conn.execute("SELECT COUNT(*) FROM realtime_items").fetchone()[0],
             "reports": conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0],
             "daily_topics": conn.execute("SELECT COUNT(*) FROM daily_topics").fetchone()[0],
+            "report_files": conn.execute("SELECT COUNT(*) FROM report_files").fetchone()[0],
         }
-
-
-def sync_reports_from_output(root, db_path=DEFAULT_DB_PATH):
-    output_root = Path(root) / "output"
-    if not output_root.exists():
-        return 0
-    existing = get_report_summaries(db_path)
-    added = 0
-    for date_dir in sorted(output_root.iterdir()):
-        if not date_dir.is_dir() or date_dir.name in existing:
-            continue
-        summary_path = date_dir / "summary.json"
-        if not summary_path.exists():
-            continue
-        try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not summary.get("date"):
-            summary["date"] = date_dir.name
-        save_report_summary(summary, db_path=db_path)
-        added += 1
-    return added

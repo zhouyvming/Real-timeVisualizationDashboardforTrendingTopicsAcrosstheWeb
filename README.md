@@ -6,29 +6,23 @@
 - Word 分析报告
 - 离线 HTML 可视化大屏
 
-脚本会按日期输出到 `output/YYYY-MM-DD/`。同一天重复执行成功后会覆盖当天目录；如果抓取或生成失败，会保留当天上一次成功生成的文件。
+所有数据统一存储在 SQLite 数据库 `data/hotsearch.db` 中，包括实时热榜、每日报告摘要、每日去重话题以及生成的 HTML / Excel / Word 报告文件；同一天重复执行成功后会更新当天记录，如果抓取或生成失败，会保留当天上一次成功的数据。
 
 ## 目录说明
 
 - `generate_deliverables.py`
   - 主脚本。负责抓取、清洗、分析和导出，并写入 SQLite。
 - `backend/`
-  - 后端 API（FastAPI + Uvicorn）：`app.py` 提供接口与进程内自动更新调度，`db.py` 负责 SQLite 存储。
+  - 后端 API（FastAPI + Uvicorn）：`app.py` 提供接口与进程内自动更新调度，`db.py` 负责 SQLite 存储，`run.py` 为开发启动入口。
   - 自动更新只在后端进程运行期间生效，停止项目后不会在系统后台继续抓取。
 - `frontend/`
   - 前端工程（Vite + React）：`npm run dev` 启动开发服务器，自动代理 `/api` 与 `/files` 到后端。
 - `package.json`
   - 根启动脚本：`npm run dev` 同时启动前后端。
-- `dashboard_server.py`
-  - 兼容入口，转发到 `backend.app`（保留旧命令）。
 - `templates/dashboard.html`
   - 每日离线可视化大屏的 HTML/CSS/JS 模板，数据通过占位符注入。
 - `data/hotsearch.db`
-  - SQLite 数据库：实时热榜快照、每日报告摘要、每日去重话题。
-- `output/YYYY-MM-DD/`
-  - 每天生成的交付物目录（含 `summary.json` 摘要）。
-- `data/raw/YYYY-MM-DD/`
-  - 每天抓取到的原始页面和中间数据留档。
+  - SQLite 数据库：实时热榜快照、每日报告摘要、每日去重话题、报告文件（HTML / Excel / Word / 口径说明）。
 - `logs/`
   - 后端运行日志 `logs/app.log`（自动创建）。
 - `tests/`
@@ -90,8 +84,8 @@ python generate_deliverables.py
 - 抓取当天实时热搜数据（HTTP 请求失败会自动重试）
 - 主监测页不可用时，自动降级到微博/抖音实时热搜接口
 - 尝试补充微博热度与分类数据
-- 生成当天交付物
-- 将原始抓取数据保存到 `data/raw/YYYY-MM-DD/`
+- 生成当天交付物（Excel / Word / 离线 HTML）
+- 将抓取结果与报告文件统一写入 `data/hotsearch.db`
 
 查看命令行帮助：
 
@@ -107,7 +101,7 @@ python generate_deliverables.py --help
 python generate_deliverables.py 2026-06-17
 ```
 
-日期必须使用 `YYYY-MM-DD` 格式。执行成功后会输出到对应日期目录，例如 `output/2026-06-17/`。
+日期必须使用 `YYYY-MM-DD` 格式。执行成功后结果会写入 `data/hotsearch.db`，可在实时大屏的历史交付物中查看或下载。
 
 注意：补跑依赖公开数据源仍然保留那一天的记录。如果主数据源已经查不到该日期，脚本会报“无可用微博/抖音实时数据”，并且不会删除已有的同日成功结果。
 
@@ -167,8 +161,9 @@ python -m backend.app --host 0.0.0.0 --port 8000
 - `realtime_items`：该批次下微博 / 抖音实时热榜明细
 - `reports`：每日报告摘要（日期、去重条数、平台条数、来源、生成时间）
 - `daily_topics`：每日去重话题明细（平台、标题、记录时间、小时、分类、链接、热度、排名）
+- `report_files`：每日生成的报告文件内容（HTML、Excel、Word、数据来源与口径说明）
 
-实时大屏接口从 SQLite 读取最新快照，自动更新和手动生成都会写入 `reports` 与 `daily_topics`。
+实时大屏接口从 SQLite 读取最新快照与历史报告，自动更新和手动生成都会写入以上数据表，不再生成 `output/` 或 `data/raw/` 目录。
 
 ## 项目运行期间自动更新
 
@@ -197,35 +192,21 @@ python -m backend.app --archive-interval 10   # 修改运行期自动归档间�
 - 微博补充源：`lxw15337674/weibo-trending-hot-history` 的当日小时级归档，用于补充最高热度、分类和排名；抓取失败不影响主流程。
 - 网络请求对 429/5xx 和连接异常最多重试 3 次；404 等确定性错误不重试。
 
-## 输出结果
+## 报告与交付物存储
 
-执行成功后，会生成类似目录：
+执行成功后，Excel / Word / 离线 HTML / 数据来源与口径说明都会以文件内容的形式存入 SQLite 的 `report_files` 表：
 
-```text
-output/
-  2026-06-15/
-    2026-06-15_微博抖音热搜全天汇总.xlsx
-    2026-06-15_微博抖音热搜分析报告.docx
-    2026-06-15_微博抖音热搜可视化大屏.html
-    数据来源与口径.txt
-    charts/
-```
+- 前端“今日报告”按钮直接打开当天 HTML 大屏
+- “历史交付物”列表中的大屏 / Excel / Word 按钮从 SQLite 读取并下载
+- 后端接口：`/files/{日期}/{文件名}`
 
-如果同一天重复执行成功，脚本会覆盖 `output/当天日期/`。
+如果同一天重复执行成功，会更新当天在 SQLite 中的记录；历史日期记录不会被删除。
 
-历史日期目录不会被删除。
-
-如果执行过程中发生网络错误或生成失败，已有的当天成功结果不会被删除。
+如果执行过程中发生网络错误或生成失败，SQLite 中已有的当天成功结果不会被删除。
 
 ## 查看 HTML 大屏
 
-生成完成后，直接双击打开当天目录下的 HTML 文件即可：
-
-```text
-output/YYYY-MM-DD/YYYY-MM-DD_微博抖音热搜可视化大屏.html
-```
-
-这个 HTML 是离线单文件，不需要本地启动 Web 服务。
+启动项目后，在实时大屏顶部点击“今日报告”，或在历史交付物列表中点击“大屏”即可打开当天的离线 HTML 报告（内容由后端从 SQLite 提供）。
 
 ## 运行测试
 
@@ -244,8 +225,8 @@ python -m pytest tests/test_generate_deliverables.py -q
 - 脚本会对 429/5xx 与连接异常自动重试 3 次
 - 主监测页仍失败时，当天任务会自动尝试微博/抖音实时热搜接口降级
 - 先确认当前电脑网络正常，稍后重新执行一次
-- 查看 `data/raw/YYYY-MM-DD/` 下是否留下了抓取快照或错误文件（如 `fallback_rows.json`、`weibo_archive_error.txt`）
-- 失败不会删除 `output/YYYY-MM-DD/` 中上一次成功生成的交付物
+- 查看后端日志 `logs/app.log` 中的抓取与报错信息
+- 失败不会删除 SQLite 中上一次成功生成的报告与数据
 
 ### 2. 当天没有可用数据
 
