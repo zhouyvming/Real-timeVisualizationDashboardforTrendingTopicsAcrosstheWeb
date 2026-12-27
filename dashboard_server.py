@@ -2,6 +2,7 @@
 
 from backend.app import (  # noqa: F401
     LOG_BUFFER,
+    AutoArchiveScheduler,
     MemoryLogHandler,
     RealtimeCollector,
     ReportRunner,

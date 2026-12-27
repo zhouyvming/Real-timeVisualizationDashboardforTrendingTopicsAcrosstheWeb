@@ -1,132 +1,66 @@
 import json
+import os
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
 import dashboard_server
 import generate_deliverables as g
-import scheduler
+from backend.app import AutoArchiveScheduler
 
 
-class _FakeCompleted:
-    def __init__(self, returncode=0, stdout="", stderr=""):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
+class _FakeRunner:
+    def __init__(self):
+        self.started = []
+
+    def status(self):
+        return {"running": False}
+
+    def start(self, date_str=None):
+        self.started.append(date_str)
+        return True
 
 
-def test_validate_time_accepts_and_rejects():
-    assert scheduler.validate_time("23:30") == "23:30"
-    assert scheduler.validate_time("00:05") == "00:05"
-    for value in ("24:00", "9:30", "23:60", "", "abc"):
-        try:
-            scheduler.validate_time(value)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"{value!r} should be rejected")
+def test_auto_archive_scheduler_updates_and_triggers(tmp_path):
+    runner = _FakeRunner()
+    scheduler = AutoArchiveScheduler(runner, root=tmp_path, enabled=True, run_on_start=False)
+
+    status = scheduler.status()
+    assert status["enabled"] is True
+    assert status["interval_minutes"] == 10
+    assert status["mode"] == "in-process"
+    assert "仅在本项目运行期间生效" in status["note"]
+
+    scheduler.update(minutes=15)
+    assert scheduler.status()["interval_minutes"] == 15
+
+    scheduler.update(enabled=False)
+    assert scheduler.status()["enabled"] is False
+
+    with pytest.raises(ValueError):
+        scheduler.update(minutes=0)
+
+    assert scheduler.trigger_now() is True
+    assert runner.started == [None]
 
 
-def test_build_task_command_uses_venv_python_when_present(tmp_path):
-    venv_python = tmp_path / ".venv" / "Scripts" / "python.exe"
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_text("", encoding="utf-8")
+def test_auto_archive_scheduler_runs_on_start(tmp_path):
+    runner = _FakeRunner()
+    scheduler = AutoArchiveScheduler(runner, interval_minutes=30, root=tmp_path, enabled=True, run_on_start=True)
 
-    command = scheduler.build_task_command(tmp_path)
-
-    assert str(venv_python) in command
-    assert "scheduled_job.py" in command
-
-
-def test_install_daily_task_builds_schtasks_command(monkeypatch, tmp_path):
-    monkeypatch.setattr(scheduler.sys, "platform", "win32")
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(args)
-        return _FakeCompleted(0, "SUCCESS")
-
-    result = scheduler.install_daily_task("23:30", root=tmp_path, run=fake_run)
-
-    assert result["time"] == "23:30"
-    assert result["task_name"] == scheduler.TASK_NAME
-    create_call = next(call for call in calls if "/Create" in call)
-    assert create_call[:4] == ["schtasks", "/Create", "/TN", scheduler.TASK_NAME]
-    assert create_call[create_call.index("/SC") + 1] == "DAILY"
-    assert create_call[create_call.index("/ST") + 1] == "23:30"
-    assert any(call[0] == "powershell" for call in calls)
-
-
-def test_install_interval_task_builds_minute_schedule(monkeypatch, tmp_path):
-    monkeypatch.setattr(scheduler.sys, "platform", "win32")
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(args)
-        return _FakeCompleted(0, "SUCCESS")
-
-    result = scheduler.install_interval_task(30, root=tmp_path, run=fake_run)
-
-    assert result["interval_minutes"] == 30
-    create_call = next(call for call in calls if "/Create" in call)
-    assert create_call[create_call.index("/SC") + 1] == "MINUTE"
-    assert create_call[create_call.index("/MO") + 1] == "30"
-    assert create_call[create_call.index("/ST") + 1] == "00:00"
-
-
-def test_validate_interval_accepts_and_rejects():
-    assert scheduler.validate_interval("30") == 30
-    for value in (0, -5, 1441, "abc"):
-        try:
-            scheduler.validate_interval(value)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"{value!r} should be rejected")
-
-
-def test_install_daily_task_raises_on_failure(monkeypatch, tmp_path):
-    monkeypatch.setattr(scheduler.sys, "platform", "win32")
-
-    def fake_run(args, **kwargs):
-        return _FakeCompleted(1, "", "access denied")
-
+    scheduler.start()
     try:
-        scheduler.install_daily_task("23:30", root=tmp_path, run=fake_run)
-    except RuntimeError as exc:
-        assert "access denied" in str(exc)
-    else:
-        raise AssertionError("should raise")
-
-
-def test_get_task_status_parses_localized_output(monkeypatch):
-    monkeypatch.setattr(scheduler.sys, "platform", "win32")
-    output = "\n".join(
-        [
-            "任务名                                  : \\WeiboDouyinHotSearchAuto",
-            "模式                                    : 就绪",
-            "下次运行时间                            : 2026/12/28 23:30:00",
-            "上次运行时间                            : 2026/12/27 23:30:00",
-            "上次结果                                : 0",
-            "计划类型                                : 一次性, 分钟",
-            "要运行的任务                            : python.exe scheduled_job.py",
-            "开始时间                                : 0:00:00",
-            "重复: 每:                               0 小时， 30 分钟",
-            "重复: 如果还在运行，停止:               已禁用",
-        ]
-    )
-
-    def fake_run(args, **kwargs):
-        return _FakeCompleted(0, output)
-
-    status = scheduler.get_task_status(run=fake_run)
-
-    assert status["installed"] is True
-    assert status["next_run"] == "2026/12/28 23:30:00"
-    assert status["status"] == "就绪"
-    assert status["last_result"] == "0"
-    assert status["start_time"] == "0:00:00"
-    assert "30 分钟" in status["repeat"]
+        for _ in range(50):
+            status = scheduler.status()
+            if runner.started and status["next_run_at"]:
+                break
+            time.sleep(0.05)
+        assert runner.started == [None]
+        assert status["last_trigger_at"]
+        assert status["next_run_at"]
+    finally:
+        scheduler.stop()
 
 
 def test_realtime_collector_builds_snapshot_and_keeps_last_good_data(tmp_path):
@@ -177,14 +111,7 @@ def test_list_history_reads_summary_and_files(tmp_path):
     assert all(item["url"].startswith("/files/2026-06-15/") for item in entries[0]["files"])
 
 
-def test_dashboard_http_endpoints(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler, "get_task_status", lambda *a, **k: {"supported": True, "installed": False})
-    schedule_calls = []
-    monkeypatch.setattr(
-        scheduler,
-        "install_interval_task",
-        lambda minutes, root=None: schedule_calls.append(minutes) or {"interval_minutes": minutes},
-    )
+def test_dashboard_http_endpoints(tmp_path):
     date_dir = tmp_path / "output" / "2026-06-15"
     date_dir.mkdir(parents=True)
     (date_dir / "report.html").write_text("<h1>ok</h1>", encoding="utf-8")
@@ -196,18 +123,7 @@ def test_dashboard_http_endpoints(tmp_path, monkeypatch):
         def refresh(self):
             return True
 
-    class FakeRunner:
-        def __init__(self):
-            self.started = []
-
-        def status(self):
-            return {"running": False, "last_error": "", "last_summary": None}
-
-        def start(self, date_str=None):
-            self.started.append(date_str)
-            return True
-
-    runner = FakeRunner()
+    runner = _FakeRunner()
     app = dashboard_server.create_app(
         root=tmp_path,
         collector=FakeCollector(),
@@ -225,7 +141,20 @@ def test_dashboard_http_endpoints(tmp_path, monkeypatch):
 
         response = client.get("/api/status")
         assert response.status_code == 200
-        assert "schedule" in response.json()
+        payload = response.json()
+        assert "auto_archive" in payload
+        assert "schedule" not in payload
+
+        response = client.post("/api/auto-archive", json={"minutes": 15})
+        assert response.status_code == 200
+        assert response.json()["auto_archive"]["interval_minutes"] == 15
+
+        response = client.post("/api/auto-archive", json={"enabled": False})
+        assert response.status_code == 200
+        assert response.json()["auto_archive"]["enabled"] is False
+
+        response = client.post("/api/auto-archive", json={"minutes": 0})
+        assert response.status_code == 400
 
         response = client.get("/files/2026-06-15/report.html")
         assert response.status_code == 200
@@ -240,10 +169,6 @@ def test_dashboard_http_endpoints(tmp_path, monkeypatch):
 
         response = client.post("/api/run", json={"date": "bad"})
         assert response.status_code == 400
-
-        response = client.post("/api/schedule", json={"action": "install", "every": 30})
-        assert response.status_code == 200
-        assert schedule_calls == [30]
 
 
 def test_sqlite_realtime_snapshot_roundtrip(tmp_path):
@@ -299,7 +224,7 @@ def test_realtime_collector_persists_snapshot_to_sqlite(tmp_path):
 def test_run_pipeline_rejects_concurrent_run(tmp_path):
     lock_dir = tmp_path / "data"
     lock_dir.mkdir(parents=True)
-    (lock_dir / ".pipeline.lock").write_text("99999", encoding="utf-8")
+    (lock_dir / ".pipeline.lock").write_text(str(os.getpid()), encoding="utf-8")
 
     with pytest.raises(g.PipelineBusyError):
         g.run_pipeline(

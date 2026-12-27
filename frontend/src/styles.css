@@ -133,14 +133,6 @@ body {
   text-shadow: 0 0 14px rgba(0, 229, 255, 0.55);
 }
 
-.brand-sub {
-  margin-top: 4px;
-  font-size: 10px;
-  letter-spacing: 0.24em;
-  color: #5c86a8;
-  font-family: Consolas, monospace;
-}
-
 .hud-meta {
   display: flex;
   align-items: center;

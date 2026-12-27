@@ -1,6 +1,6 @@
 # 每日热搜抓取与报告生成
 
-这个项目用于自动抓取当天微博和抖音热搜数据（支持每 30 分钟定时更新与实时大屏），并生成与当前项目一致风格的交付物：
+这个项目用于自动抓取当天微博和抖音热搜数据（仅在项目运行期间自动更新，支持实时大屏），并生成与当前项目一致风格的交付物：
 
 - Excel 汇总表
 - Word 分析报告
@@ -12,10 +12,9 @@
 
 - `generate_deliverables.py`
   - 主脚本。负责抓取、清洗、分析和导出，并写入 SQLite。
-- `scheduler.py` / `scheduled_job.py`
-  - 定时任务管理与定时执行入口（Windows 任务计划程序，默认每 30 分钟更新）。
 - `backend/`
-  - 后端 API（FastAPI + Uvicorn）：`app.py` 提供接口，`db.py` 负责 SQLite 存储。
+  - 后端 API（FastAPI + Uvicorn）：`app.py` 提供接口与进程内自动更新调度，`db.py` 负责 SQLite 存储。
+  - 自动更新只在后端进程运行期间生效，停止项目后不会在系统后台继续抓取。
 - `frontend/`
   - 前端工程（Vite + React）：`npm run dev` 启动开发服务器，自动代理 `/api` 与 `/files` 到后端。
 - `package.json`
@@ -31,7 +30,7 @@
 - `data/raw/YYYY-MM-DD/`
   - 每天抓取到的原始页面和中间数据留档。
 - `logs/`
-  - 定时任务运行日志（自动创建）。
+  - 后端运行日志 `logs/app.log`（自动创建）。
 - `tests/`
   - 针对关键运行时逻辑的自动化测试。
 
@@ -141,17 +140,20 @@ npm run build          # 构建前端生产包到 frontend/dist
 
 - 微博 / 抖音实时热榜 TOP 20、热度 TOP 10、主题结构、热词脉冲与可搜索明细表
 - 实时热榜每 60 秒自动采集并写入 SQLite，前端每 8 秒同步一次，可点击“立即刷新”
-- 归档数据由定时任务每 30 分钟自动更新，大屏自动读取最新交付物
+- 项目启动后后端立即抓取一次，并在运行期间每 10 分钟自动更新归档数据
 - “立即生成今日报告”按钮：在后台执行完整抓取与导出，并显示运行状态与日志
 - 历史交付物列表：直接打开或下载每日 HTML 大屏、Excel、Word
-- 定时任务面板：查看执行周期与下次运行时间、修改“每 N 分钟”自动更新、取消任务
-- 运行日志：实时查看抓取进度与定时任务日志
+- 运行期自动更新面板：查看下次运行时间、修改“每 N 分钟”、暂停/恢复或立即生成
+- 运行日志：实时查看抓取进度与后端运行日志
 
 常用后端参数（通过模块启动）：
 
 ```powershell
 # 修改实时热榜采集间隔（秒）
 python -m backend.app --interval 30
+
+# 修改运行期自动归档间隔（分钟，默认 10）
+python -m backend.app --archive-interval 10
 
 # 局域网访问（请自行确认网络环境安全）
 python -m backend.app --host 0.0.0.0 --port 8000
@@ -166,39 +168,24 @@ python -m backend.app --host 0.0.0.0 --port 8000
 - `reports`：每日报告摘要（日期、去重条数、平台条数、来源、生成时间）
 - `daily_topics`：每日去重话题明细（平台、标题、记录时间、小时、分类、链接、热度、排名）
 
-实时大屏接口从 SQLite 读取最新快照，定时任务和手动生成都会写入 `reports` 与 `daily_topics`。
+实时大屏接口从 SQLite 读取最新快照，自动更新和手动生成都会写入 `reports` 与 `daily_topics`。
 
-## 每 30 分钟自动更新（定时任务）
+## 项目运行期间自动更新
 
-默认安装为每 30 分钟执行一次，开机状态下自动更新当天报告数据：
+本项目**不会注册任何 Windows 计划任务或开机自启服务**。只有在你手动启动项目（`npm run dev` 或单独启动后端）时，后端进程内才会执行自动抓取：
+
+- 启动后立即抓取并生成一次当天报告
+- 运行期间每 10 分钟自动重新抓取，更新当天交付物与 SQLite
+- 实时热榜每 60 秒采集一次并写入 SQLite
+- 停止 `npm run dev` / 后端服务后，所有自动抓取立即停止，不会在系统后台继续运行
+
+可在前端“运行期自动更新”面板中修改间隔、暂停/恢复或点击“立即生成今日报告”。上一轮未结束时自动跳过本轮，不会并发写坏输出。
+
+后端启动参数：
 
 ```powershell
-python scheduler.py install --every 30
-python scheduler.py status
+python -m backend.app --archive-interval 10   # 修改运行期自动归档间隔（分钟，默认 10）
 ```
-
-其他命令：
-
-```powershell
-# 修改间隔（重新执行 install 即可覆盖，例如每 15 分钟）
-python scheduler.py install --every 15
-
-# 改为每天固定时间执行
-python scheduler.py install --time 23:30
-
-# 取消定时任务
-python scheduler.py uninstall
-
-# 立即执行一次完整抓取（验证环境）
-python scheduler.py run-now
-```
-
-- 任务名称：`WeiboDouyinHotSearchAuto`（会自动清理旧的每日任务）
-- 执行程序：项目 `.venv` 中的 Python + `scheduled_job.py`
-- 运行日志：`logs/scheduler.log`
-- 单实例保护：上一轮未结束时自动跳过本轮，不会并发写坏输出
-- 安装时会尝试开启“错过计划时间后尽快运行”，电脑休眠/关机后可自动补跑
-- 也可以在实时大屏界面的“每日自动归档”面板中修改间隔或取消任务
 
 ## 数据源与容错
 

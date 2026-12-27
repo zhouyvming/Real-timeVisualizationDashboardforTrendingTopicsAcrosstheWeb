@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost } from "./api.js";
-import { fmt, parseIntervalMinutes } from "./utils.js";
+import { fmt } from "./utils.js";
 import {
   Panel,
   WorldMap,
@@ -19,10 +19,10 @@ export default function App() {
   const [realtime, setRealtime] = useState(null);
   const [status, setStatus] = useState(null);
   const [history, setHistory] = useState([]);
-  const [logs, setLogs] = useState({ live: [], scheduler: [] });
+  const [logs, setLogs] = useState({ live: [], file: [] });
   const [search, setSearch] = useState("");
   const [platform, setPlatform] = useState("");
-  const [scheduleEvery, setScheduleEvery] = useState(30);
+  const [scheduleEvery, setScheduleEvery] = useState(10);
   const [scheduleMsg, setScheduleMsg] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
@@ -88,10 +88,9 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const sc = status && status.schedule;
-    if (sc && sc.installed && !scheduleEdited.current) {
-      const minutes = parseIntervalMinutes(sc);
-      if (minutes) setScheduleEvery(minutes);
+    const aa = status && status.auto_archive;
+    if (aa && aa.interval_minutes && !scheduleEdited.current) {
+      setScheduleEvery(aa.interval_minutes);
     }
   }, [status]);
 
@@ -159,9 +158,10 @@ export default function App() {
       : realtime && realtime.updated_at
         ? "实时连接"
         : "连接中";
-  const schedule = status && status.schedule;
-  const archiveInterval = parseIntervalMinutes(schedule) || 30;
-  const archiveHint = schedule && schedule.installed ? `归档每 ${archiveInterval} 分钟更新` : "归档定时未启用";
+  const autoArchive = status && status.auto_archive;
+  const archiveInterval = (autoArchive && autoArchive.interval_minutes) || 10;
+  const archiveHint =
+    autoArchive && autoArchive.enabled ? `运行期每 ${archiveInterval} 分钟自动更新` : "运行期自动更新已暂停";
   const alertText = connectionError
     ? `无法连接后端服务：${connectionError}`
     : realtime && realtime.error
@@ -201,11 +201,12 @@ export default function App() {
           setScheduleMsg("请输入 1 到 1440 之间的分钟数");
           return;
         }
-        await apiPost("/api/schedule", { action: "install", every });
-        setScheduleMsg(`已设置每 ${every} 分钟自动更新归档数据`);
-      } else {
-        await apiPost("/api/schedule", { action: "uninstall" });
-        setScheduleMsg("已取消自动更新任务");
+        await apiPost("/api/auto-archive", { enabled: true, minutes: every });
+        setScheduleMsg(`已设置：项目运行期间每 ${every} 分钟自动更新`);
+      } else if (action === "toggle") {
+        const next = !(autoArchive && autoArchive.enabled);
+        await apiPost("/api/auto-archive", { enabled: next });
+        setScheduleMsg(next ? "已恢复运行期自动更新" : "已暂停运行期自动更新");
       }
       await fetchStatus();
     } catch (e) {
@@ -225,7 +226,6 @@ export default function App() {
             <h1>
               微博 × 抖音 <em>实时热点态势感知</em>
             </h1>
-            <div className="brand-sub">SOCIAL HOTSPOT SITUATION AWARENESS · REAL-TIME INTELLIGENCE</div>
           </div>
         </div>
         <div className="hud-meta">
@@ -233,12 +233,13 @@ export default function App() {
             <span className={`live-dot ${badgeState}`} />
             {badgeText}
           </div>
-          <div className="hud-chip clock">
+          <div className="hud-chip clock" title="当前设备时间">
+            <span className="chip-label">当前时间</span>
             <b>{clockText}</b>
             <small>{dateText}</small>
           </div>
-          <div className="hud-chip">
-            <span className="chip-label">SYNC</span>
+          <div className="hud-chip" title="最近一次实时数据采集时间">
+            <span className="chip-label">数据更新</span>
             {realtime && realtime.updated_at ? realtime.updated_at.slice(11) : "--:--:--"}
           </div>
           <button className="hud-btn" onClick={handleRefresh} disabled={refreshing}>
@@ -378,7 +379,7 @@ export default function App() {
 
         <div className="lower-right">
           <SchedulePanel
-            schedule={schedule}
+            autoArchive={autoArchive}
             runner={status && status.runner}
             scheduleEvery={scheduleEvery}
             setScheduleEvery={(v) => {
@@ -387,9 +388,7 @@ export default function App() {
             }}
             scheduleMsg={scheduleMsg}
             onInstall={() => handleSchedule("install")}
-            onUninstall={() => {
-              if (window.confirm("确认取消自动更新任务？")) handleSchedule("uninstall");
-            }}
+            onToggle={() => handleSchedule("toggle")}
             onRun={handleRun}
           />
           <Panel title="历史交付物" en="ARCHIVE" className="history-panel">
@@ -405,7 +404,7 @@ export default function App() {
 
       <footer className="hud-foot">
         <span>数据源：微博 / 抖音公开实时热搜接口 · SQLite 存储 data/hotsearch.db · {archiveHint}</span>
-        <span>实时热榜每 {realtime ? realtime.interval || 60 : 60} 秒采集 · 仅供观察参考</span>
+        <span>实时热榜每 {realtime ? realtime.interval || 60 : 60} 秒采集 · 仅项目运行期间生效 · 仅供观察参考</span>
       </footer>
     </div>
   );

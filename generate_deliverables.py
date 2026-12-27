@@ -14,6 +14,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 import jieba
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 from docx import Document
@@ -921,6 +924,37 @@ class PipelineBusyError(RuntimeError):
     pass
 
 
+def _pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 @contextmanager
 def pipeline_lock(root, stale_seconds=1800):
     lock_dir = Path(root) / "data"
@@ -933,15 +967,21 @@ def pipeline_lock(root, stale_seconds=1800):
         except FileExistsError:
             try:
                 age = time.time() - lock_path.stat().st_mtime
+                raw = lock_path.read_text(encoding="ascii", errors="ignore").strip()
+                holder = int(raw) if raw.isdigit() else 0
             except FileNotFoundError:
                 continue
-            if age > stale_seconds:
-                try:
-                    lock_path.unlink()
-                except FileNotFoundError:
-                    pass
-                continue
-            raise PipelineBusyError("已有抓取任务正在运行，请稍后再试")
+            except Exception:
+                age, holder = 0, 0
+            if holder == os.getpid() or (holder and _pid_alive(holder)):
+                raise PipelineBusyError("已有抓取任务正在运行，请稍后再试")
+            if holder == 0 and age <= stale_seconds:
+                raise PipelineBusyError("已有抓取任务正在运行，请稍后再试")
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
+            continue
         else:
             try:
                 os.write(fd, str(os.getpid()).encode("ascii"))

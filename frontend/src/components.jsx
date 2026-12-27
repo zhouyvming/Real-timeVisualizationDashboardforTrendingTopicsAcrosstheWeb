@@ -1,4 +1,4 @@
-import { heat, safeUrl, parseIntervalMinutes, fmt } from "./utils.js";
+import { heat, safeUrl, fmt } from "./utils.js";
 import { WORLD_OUTLINE, WORLD_DOTS, CITIES } from "./worldMap.js";
 
 export function Panel({ title, en, className = "", extra, children }) {
@@ -347,18 +347,18 @@ export function RealtimeTable({ items }) {
 }
 
 export function SchedulePanel({
-  schedule,
+  autoArchive,
   runner,
   scheduleEvery,
   setScheduleEvery,
   scheduleMsg,
   onInstall,
-  onUninstall,
+  onToggle,
   onRun,
 }) {
-  const sc = schedule || {};
-  const installed = !!sc.installed;
-  const interval = parseIntervalMinutes(sc);
+  const aa = autoArchive || {};
+  const enabled = !!aa.enabled;
+  const interval = aa.interval_minutes || 0;
   const running = !!(runner && runner.running);
   let runText = "";
   let runClass = "run-status";
@@ -373,33 +373,31 @@ export function SchedulePanel({
     runClass += " ok";
   }
   return (
-    <Panel title="每日自动归档" en="AUTO ARCHIVE" className="schedule-panel">
+    <Panel title="运行期自动更新" en="IN-PROCESS AUTO UPDATE" className="schedule-panel">
       <div className="schedule-box">
         <div className="sched-item">
-          <small>定时状态</small>
-          <b className={`sched-state ${installed ? "on" : "off"}`}>
-            {installed ? "已启用" : sc.supported === false ? "不支持" : "未启用"}
-          </b>
+          <small>自动更新</small>
+          <b className={`sched-state ${enabled ? "on" : "off"}`}>{enabled ? "运行期已启用" : "已暂停"}</b>
         </div>
         <div className="sched-item">
           <small>执行周期</small>
-          <b>{installed ? (interval ? `每 ${interval} 分钟` : sc.schedule || "—") : "—"}</b>
+          <b>{enabled && interval ? `每 ${interval} 分钟` : "—"}</b>
         </div>
         <div className="sched-item">
           <small>下次运行</small>
-          <b>{installed ? sc.next_run || "—" : sc.message || "未安装"}</b>
+          <b>{enabled ? aa.next_run_at || "计算中…" : "—"}</b>
         </div>
         <div className="sched-item">
-          <small>上次运行</small>
-          <b>{installed ? sc.last_run || "—" : "—"}</b>
+          <small>上次触发</small>
+          <b>{aa.last_trigger_at || "—"}</b>
         </div>
         <div className="sched-item">
-          <small>上次结果</small>
-          <b>{installed ? sc.last_result || "—" : "—"}</b>
+          <small>上次生成</small>
+          <b>{(runner && runner.last_success_at) || "—"}</b>
         </div>
         <div className="sched-item">
-          <small>计划任务</small>
-          <b>{sc.task_name || "—"}</b>
+          <small>生效范围</small>
+          <b>仅项目运行期间</b>
         </div>
       </div>
       <div className="schedule-form">
@@ -416,17 +414,19 @@ export function SchedulePanel({
           分钟自动更新
         </label>
         <button className="hud-btn cyan" onClick={onInstall}>
-          保存定时
+          保存间隔
         </button>
-        <button className="hud-btn" onClick={onUninstall}>
-          取消定时
+        <button className="hud-btn" onClick={onToggle}>
+          {enabled ? "暂停自动更新" : "恢复自动更新"}
         </button>
         <button className="hud-btn primary" disabled={running} onClick={onRun}>
           {running ? "正在生成…" : "立即生成今日报告"}
         </button>
         <span className={runClass}>{runText}</span>
       </div>
-      {scheduleMsg ? <div className="schedule-msg">{scheduleMsg}</div> : null}
+      <div className="schedule-msg">
+        {scheduleMsg || "仅在本项目运行期间自动抓取；停止 npm run dev / 后端服务后不会在系统后台继续更新。"}
+      </div>
     </Panel>
   );
 }
@@ -463,6 +463,7 @@ export function HistoryPanel({ history }) {
 }
 
 export function LogsPanel({ logs }) {
-  const lines = [...((logs && logs.live) || []), ...(((logs && logs.scheduler) || []).slice(-60))];
+  const fileLines = (logs && logs.file) || [];
+  const lines = fileLines.length ? fileLines.slice(-80) : (logs && logs.live) || [];
   return <pre className="logs">{lines.length ? lines.join("\n") : "暂无日志"}</pre>;
 }

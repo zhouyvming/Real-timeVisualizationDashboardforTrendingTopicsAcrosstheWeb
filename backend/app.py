@@ -21,11 +21,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 import generate_deliverables as g
-import scheduler
 from . import db as store
 
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ARCHIVE_INTERVAL_MINUTES = 10
 logger = logging.getLogger("dashboard")
 
 
@@ -53,6 +53,16 @@ def setup_logging():
     root_logger.setLevel(logging.INFO)
     if LOG_BUFFER not in root_logger.handlers:
         root_logger.addHandler(LOG_BUFFER)
+    if not any(getattr(handler, "_dashboard_file", False) for handler in root_logger.handlers):
+        try:
+            log_dir = ROOT / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            file_handler = logging.FileHandler(log_dir / "app.log", encoding="utf-8")
+            file_handler._dashboard_file = True
+            file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+            root_logger.addHandler(file_handler)
+        except Exception:
+            pass
     if not any(getattr(handler, "_dashboard_stream", False) for handler in root_logger.handlers):
         stream_handler = logging.StreamHandler(sys.stderr)
         stream_handler._dashboard_stream = True
@@ -262,6 +272,90 @@ class ReportRunner:
             )
 
 
+class AutoArchiveScheduler:
+    """项目运行期间的后台自动归档调度器；服务停止即停止，不注册任何系统任务。"""
+
+    def __init__(self, runner, interval_minutes=DEFAULT_ARCHIVE_INTERVAL_MINUTES, root=ROOT, enabled=True, run_on_start=True):
+        self.runner = runner
+        self.root = Path(root)
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._run_on_start = bool(run_on_start)
+        self._state = {
+            "enabled": bool(enabled),
+            "interval_minutes": max(1, min(1440, int(interval_minutes))),
+            "next_run_at": "",
+            "last_trigger_at": "",
+            "mode": "in-process",
+            "note": "仅在本项目运行期间生效，停止服务后不会继续抓取",
+        }
+
+    def update(self, enabled=None, minutes=None):
+        with self._lock:
+            if enabled is not None:
+                self._state["enabled"] = bool(enabled)
+            if minutes is not None:
+                minutes = int(minutes)
+                if minutes < 1 or minutes > 1440:
+                    raise ValueError("间隔分钟数必须在 1 到 1440 之间")
+                self._state["interval_minutes"] = minutes
+            if not self._state["enabled"]:
+                self._state["next_run_at"] = ""
+        return self.status()
+
+    def status(self):
+        with self._lock:
+            return dict(self._state)
+
+    def trigger_now(self):
+        with self._lock:
+            self._state["last_trigger_at"] = g.format_beijing_time()
+        started = self.runner.start(None)
+        if not started:
+            logger.info("自动归档触发时已有报告生成任务在运行，跳过本轮")
+        return started
+
+    def _loop(self):
+        if self._run_on_start:
+            self.trigger_now()
+        while not self._stop.is_set():
+            with self._lock:
+                enabled = self._state["enabled"]
+                interval = self._state["interval_minutes"]
+                if not enabled:
+                    self._state["next_run_at"] = ""
+            if not enabled:
+                self._stop.wait(1.0)
+                continue
+            next_ts = time.time() + interval * 60
+            with self._lock:
+                self._state["next_run_at"] = g.format_beijing_time(datetime.fromtimestamp(next_ts, g.BEIJING_TZ))
+            while not self._stop.is_set() and time.time() < next_ts:
+                with self._lock:
+                    if not self._state["enabled"] or self._state["interval_minutes"] != interval:
+                        break
+                self._stop.wait(min(1.0, max(0.0, next_ts - time.time())))
+            if self._stop.is_set():
+                break
+            with self._lock:
+                if not self._state["enabled"] or self._state["interval_minutes"] != interval:
+                    continue
+            self.trigger_now()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="auto-archive-scheduler", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+
 def list_history(root=ROOT, db_path=None):
     root = Path(root)
     db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
@@ -316,17 +410,26 @@ class RunRequest(BaseModel):
     date: str | None = None
 
 
-class ScheduleRequest(BaseModel):
-    action: str
-    time: str | None = None
-    every: int | None = None
+class AutoArchiveRequest(BaseModel):
+    enabled: bool | None = None
+    minutes: int | None = None
 
 
 def _error(message, status_code=400):
     return JSONResponse(status_code=status_code, content={"error": message})
 
 
-def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler=None, start_collector=True):
+def create_app(
+    root=ROOT,
+    db_path=None,
+    collector=None,
+    runner=None,
+    log_handler=None,
+    start_collector=True,
+    archive_interval_minutes=DEFAULT_ARCHIVE_INTERVAL_MINUTES,
+    auto_archive_enabled=True,
+    run_archive_on_start=True,
+):
     root = Path(root)
     db_path = Path(db_path) if db_path else root / "data" / "hotsearch.db"
     store.init_db(db_path)
@@ -337,15 +440,25 @@ def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler
     collector = collector or RealtimeCollector(root=root, db_path=db_path)
     runner = runner or ReportRunner(root=root)
     log_handler = log_handler or LOG_BUFFER
-    schedule_cache = {"at": 0.0, "value": None}
+    auto_scheduler = AutoArchiveScheduler(
+        runner,
+        interval_minutes=archive_interval_minutes,
+        root=root,
+        enabled=auto_archive_enabled,
+        run_on_start=run_archive_on_start,
+    )
 
     @asynccontextmanager
     async def lifespan(app):
-        if start_collector and hasattr(collector, "start"):
-            collector.start()
+        setup_logging()
+        if start_collector:
+            if hasattr(collector, "start"):
+                collector.start()
+            auto_scheduler.start()
         try:
             yield
         finally:
+            auto_scheduler.stop()
             if start_collector and hasattr(collector, "stop"):
                 collector.stop()
 
@@ -356,15 +469,6 @@ def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    def schedule_status(max_age=5):
-        now = time.time()
-        cached = schedule_cache["value"]
-        if cached is not None and now - schedule_cache["at"] < max_age:
-            return cached
-        value = scheduler.get_task_status()
-        schedule_cache.update({"at": now, "value": value})
-        return value
 
     @app.get("/")
     def index():
@@ -395,7 +499,7 @@ def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler
             "now": g.format_beijing_time(),
             "root": str(root),
             "runner": runner.status(),
-            "schedule": schedule_status(),
+            "auto_archive": auto_scheduler.status(),
             "latest": history[0] if history else None,
             "history_count": len(history),
             "database": {"path": str(db_path), **store.get_db_stats(db_path)},
@@ -407,7 +511,7 @@ def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler
 
     @app.get("/api/logs")
     def logs():
-        return {"live": log_handler.lines(), "scheduler": tail_file(root / "logs" / "scheduler.log")}
+        return {"live": log_handler.lines(), "file": tail_file(root / "logs" / "app.log")}
 
     @app.post("/api/run")
     def run_report(payload: RunRequest | None = None):
@@ -424,22 +528,13 @@ def create_app(root=ROOT, db_path=None, collector=None, runner=None, log_handler
             return _error("已有报告生成任务正在运行", 409)
         return JSONResponse(status_code=202, content={"ok": True, "runner": runner.status()})
 
-    @app.post("/api/schedule")
-    def schedule(payload: ScheduleRequest):
+    @app.post("/api/auto-archive")
+    def update_auto_archive(payload: AutoArchiveRequest):
         try:
-            if payload.action == "install":
-                if payload.time:
-                    result = scheduler.install_daily_task(payload.time, root=root)
-                else:
-                    result = scheduler.install_interval_task(payload.every or scheduler.DEFAULT_INTERVAL_MINUTES, root=root)
-            elif payload.action == "uninstall":
-                result = scheduler.uninstall_daily_task()
-            else:
-                return _error("未知操作", 400)
+            state = auto_scheduler.update(enabled=payload.enabled, minutes=payload.minutes)
         except Exception as exc:
             return _error(str(exc), 400)
-        schedule_cache.update({"at": 0.0, "value": None})
-        return {"ok": True, "result": result, "schedule": schedule_status()}
+        return {"ok": True, "auto_archive": state}
 
     @app.get("/files/{date_str}/{filename}")
     def serve_file(date_str: str, filename: str):
@@ -476,14 +571,33 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机 127.0.0.1")
     parser.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     parser.add_argument("--interval", type=int, default=60, help="实时数据刷新间隔（秒），默认 60")
+    parser.add_argument(
+        "--archive-interval",
+        type=int,
+        default=DEFAULT_ARCHIVE_INTERVAL_MINUTES,
+        help=f"运行期间自动归档间隔（分钟），默认 {DEFAULT_ARCHIVE_INTERVAL_MINUTES}",
+    )
     parser.add_argument("--open", action="store_true", help="启动后打开前端地址")
     args = parser.parse_args(argv)
 
     setup_logging()
     collector = RealtimeCollector(interval=args.interval, root=ROOT)
-    web_app = create_app(root=ROOT, collector=collector, start_collector=True)
+    web_app = create_app(
+        root=ROOT,
+        collector=collector,
+        start_collector=True,
+        archive_interval_minutes=args.archive_interval,
+    )
     url = f"http://127.0.0.1:{args.port}/"
-    logger.info("后端 API 已启动（FastAPI）：%s（监听 %s:%s，刷新间隔 %ss，SQLite：%s）", url, args.host, args.port, collector.interval, store.DEFAULT_DB_PATH)
+    logger.info(
+        "后端 API 已启动（FastAPI）：%s（监听 %s:%s，实时刷新 %ss，运行期自动归档每 %s 分钟，SQLite：%s）",
+        url,
+        args.host,
+        args.port,
+        collector.interval,
+        args.archive_interval,
+        store.DEFAULT_DB_PATH,
+    )
     if args.open:
         try:
             webbrowser.open("http://127.0.0.1:5173/")
