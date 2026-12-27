@@ -49,6 +49,12 @@ LOG_BUFFER = MemoryLogHandler()
 
 
 def setup_logging():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
     if LOG_BUFFER not in root_logger.handlers:
