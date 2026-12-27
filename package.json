@@ -6,13 +6,15 @@
     "frontend"
   ],
   "scripts": {
-    "dev": "concurrently -k -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend\"",
-    "dev:backend": ".venv\\Scripts\\python.exe -m uvicorn backend.app:app --host 127.0.0.1 --port 8000 --reload",
+    "dev": "concurrently -k -n backend,frontend -c cyan,magenta \"npm:dev:backend\" \"npm:dev:frontend:wait\"",
+    "dev:backend": ".venv\\Scripts\\python.exe -m backend.run",
+    "dev:frontend:wait": "wait-on -t 120000 http-get://127.0.0.1:8000/api/health && npm run dev:frontend",
     "dev:frontend": "npm run dev --workspace hotsearch-frontend",
     "build": "npm run build --workspace hotsearch-frontend",
     "start:backend": ".venv\\Scripts\\python.exe dashboard_server.py --port 8000"
   },
   "devDependencies": {
-    "concurrently": "^9.1.0"
+    "concurrently": "^9.1.0",
+    "wait-on": "^9.5.1"
   }
 }
