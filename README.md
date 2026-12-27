@@ -231,7 +231,6 @@ python -m backend.app --archive-interval 10   # 修改运行期自动归档间�
 
 执行成功后，Excel / Word / 离线 HTML / 数据来源与口径说明都会以文件内容的形式存入 SQLite 的 `report_files` 表：
 
-- 前端“今日报告”按钮直接打开当天 HTML 大屏
 - “历史交付物”列表中的大屏 / Excel / Word 按钮从 SQLite 读取并下载
 - 后端接口：`/files/{日期}/{文件名}`
 
@@ -241,7 +240,7 @@ python -m backend.app --archive-interval 10   # 修改运行期自动归档间�
 
 ## 查看 HTML 大屏
 
-启动项目后，在实时大屏顶部点击“今日报告”，或在历史交付物列表中点击“大屏”即可打开当天的离线 HTML 报告（内容由后端从 SQLite 提供）。
+启动项目后，在历史交付物列表中点击“大屏”即可打开当天的离线 HTML 报告（内容由后端从 SQLite 提供）。
 
 ## 运行测试
 

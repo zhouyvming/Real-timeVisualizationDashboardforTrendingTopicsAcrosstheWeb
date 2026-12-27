@@ -15,6 +15,23 @@ import {
   LogsPanel,
 } from "./components.jsx";
 
+function Clock() {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const clockText = now.toLocaleTimeString("zh-CN", { hour12: false });
+  const dateText = now.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", weekday: "short" });
+  return (
+    <div className="hud-chip clock" title="当前设备时间">
+      <span className="chip-label">当前时间</span>
+      <b>{clockText}</b>
+      <small>{dateText}</small>
+    </div>
+  );
+}
+
 export default function App() {
   const [realtime, setRealtime] = useState(null);
   const [status, setStatus] = useState(null);
@@ -26,7 +43,6 @@ export default function App() {
   const [scheduleMsg, setScheduleMsg] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
-  const [clock, setClock] = useState(() => new Date());
   const runnerTimer = useRef(null);
   const scheduleEdited = useRef(false);
 
@@ -70,16 +86,17 @@ export default function App() {
     fetchStatus();
     fetchHistory();
     fetchLogs();
-    const t1 = setInterval(fetchRealtime, 8000);
+    const t1 = setInterval(() => {
+      if (!document.hidden) fetchRealtime();
+    }, 8000);
     const t2 = setInterval(() => {
+      if (document.hidden) return;
       fetchStatus();
       fetchLogs();
     }, 15000);
-    const t3 = setInterval(() => setClock(new Date()), 1000);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
-      clearInterval(t3);
       if (runnerTimer.current) {
         clearInterval(runnerTimer.current);
         runnerTimer.current = null;
@@ -147,7 +164,6 @@ export default function App() {
   }, [items, search, platform]);
 
   const latest = status && status.latest;
-  const htmlFile = latest && latest.files ? latest.files.find((f) => f.ext === "html") : null;
   const archivedRows = latest && latest.summary && latest.summary.rows != null ? latest.summary.rows : null;
   const badgeState = connectionError
     ? "off"
@@ -176,8 +192,6 @@ export default function App() {
     : realtime && realtime.error
       ? `提示：${realtime.error}`
       : "";
-  const clockText = clock.toLocaleTimeString("zh-CN", { hour12: false });
-  const dateText = clock.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", weekday: "short" });
 
   async function handleRefresh() {
     setRefreshing(true);
@@ -242,11 +256,7 @@ export default function App() {
             <span className={`live-dot ${badgeState}`} />
             {badgeText}
           </div>
-          <div className="hud-chip clock" title="当前设备时间">
-            <span className="chip-label">当前时间</span>
-            <b>{clockText}</b>
-            <small>{dateText}</small>
-          </div>
+          <Clock />
           <div className="hud-chip" title="最近一次实时数据采集时间">
             <span className="chip-label">数据更新</span>
             {realtime && realtime.updated_at ? realtime.updated_at.slice(11) : "--:--:--"}
@@ -254,14 +264,6 @@ export default function App() {
           <button className="hud-btn" onClick={handleRefresh} disabled={refreshing}>
             {refreshing ? "刷新中…" : "立即刷新"}
           </button>
-          <a
-            className={`hud-btn primary ${htmlFile ? "" : "disabled"}`}
-            href={htmlFile ? htmlFile.url : "#"}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            今日报告
-          </a>
         </div>
       </header>
       {alertText ? <div className="hud-alert">{alertText}</div> : null}

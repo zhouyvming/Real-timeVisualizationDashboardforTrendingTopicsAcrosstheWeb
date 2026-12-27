@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { heat, safeUrl, fmt, platformColor } from "./utils.js";
 import { WORLD_OUTLINE, WORLD_DOTS, CITIES } from "./worldMap.js";
 
@@ -37,7 +37,9 @@ const LABEL_POS = {
   "圣保罗": { dx: 8, dy: 11, anchor: "start" },
 };
 
-export function WorldMap({ stats }) {
+const DOTS_PATH = WORLD_DOTS.map(([x, y]) => `M${x} ${y}h0.01`).join("");
+
+function WorldMapInner({ stats }) {
   const hub = CITIES.find((c) => c.hub) || CITIES[0];
   const arcs = CITIES.filter((c) => !c.hub).map((c, i) => {
     const mx = (hub.x + c.x) / 2;
@@ -65,9 +67,7 @@ export function WorldMap({ stats }) {
         </defs>
         <rect width="1000" height="500" fill="url(#mapGlow)" />
         <path d={WORLD_OUTLINE} className="map-outline" />
-        {WORLD_DOTS.map(([x, y], i) => (
-          <circle key={`d-${i}`} cx={x} cy={y} r="1.5" className="map-dot" style={{ animationDelay: `${(i % 14) * 0.22}s` }} />
-        ))}
+        <path d={DOTS_PATH} className="map-dots" />
         {arcs.map((a) => (
           <path key={a.en} d={a.d} className="map-arc" style={{ animationDelay: `${a.delay}s` }} />
         ))}
@@ -98,11 +98,23 @@ export function WorldMap({ stats }) {
   );
 }
 
+export const WorldMap = memo(WorldMapInner, (prev, next) => {
+  const a = prev.stats || {};
+  const b = next.stats || {};
+  return a.total === b.total && JSON.stringify(a.platforms || []) === JSON.stringify(b.platforms || []);
+});
+
+const PLATFORM_TAB_ORDER = ["抖音", "微博", "B站", "百度", "头条"];
+
 export function PlatformRankPanel({ platforms, tops }) {
-  const names = (platforms && platforms.length ? platforms.map((p) => (typeof p === "string" ? p : p.name)) : Object.keys(tops || {}));
-  const [active, setActive] = useState(names.includes("微博") ? "微博" : names[0] || "");
+  const available = platforms && platforms.length ? platforms.map((p) => (typeof p === "string" ? p : p.name)) : Object.keys(tops || {});
+  const names = [
+    ...PLATFORM_TAB_ORDER.filter((name) => available.includes(name)),
+    ...available.filter((name) => !PLATFORM_TAB_ORDER.includes(name)),
+  ];
+  const [active, setActive] = useState(names[0] || "");
   useEffect(() => {
-    if (!names.includes(active)) setActive(names.includes("微博") ? "微博" : names[0] || "");
+    if (!names.includes(active)) setActive(names[0] || "");
   }, [names.join("|")]);
   return (
     <>
@@ -135,6 +147,7 @@ export function CrossPlatformTop({ platforms, tops }) {
       items.push({ ...it, platform: it.platform || name });
     });
   });
+  items.sort((a, b) => (Number(b.heat) || 0) - (Number(a.heat) || 0));
   if (!items.length) return <div className="empty">暂无实时数据</div>;
   return items.map((it, i) => {
     const color = platformColor(it.platform);
@@ -142,11 +155,11 @@ export function CrossPlatformTop({ platforms, tops }) {
       <div className="rank-item" key={`${it.platform}-${it.title}-${i}`}>
         <span className={`rank-no ${i < 3 ? "top" : ""}`}>{String(i + 1).padStart(2, "0")}</span>
         <div className="rank-main">
-          <a href={safeUrl(it.link)} target="_blank" rel="noopener noreferrer" title={it.title}>
-            {it.title}
-          </a>
-          <div className="rank-meta">
+          <div className="cross-title">
             <span className={`pill ${color.cls}`}>{it.platform}</span>
+            <a href={safeUrl(it.link)} target="_blank" rel="noopener noreferrer" title={it.title}>
+              {it.title}
+            </a>
           </div>
         </div>
         <div className="rank-heat">
@@ -314,7 +327,7 @@ export function RealtimeTable({ items }) {
       </tr>
     );
   }
-  return items.slice(0, 300).map((it, i) => (
+  return items.slice(0, 120).map((it, i) => (
     <tr key={`${it.platform}-${it.title}-${i}`}>
       <td>
         <span className={`pill ${platformColor(it.platform).cls}`}>{it.platform}</span>
