@@ -2,17 +2,15 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
-
-import pandas as pd
 
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = ROOT / "data" / "hotsearch.db"
 MAX_REALTIME_BATCHES = 500
 PLATFORM_ORDER = ["微博", "抖音", "百度", "头条", "B站"]
+# Tables left behind by the former daily-report feature.
+LEGACY_REPORT_TABLES = ("report_files", "daily_topics", "reports")
 _INITIALIZED_DBS = set()
 _INIT_LOCK = threading.Lock()
 
@@ -45,47 +43,6 @@ CREATE TABLE IF NOT EXISTS realtime_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_realtime_items_batch ON realtime_items(batch_id);
-
-CREATE TABLE IF NOT EXISTS reports (
-    date TEXT PRIMARY KEY,
-    rows INTEGER DEFAULT 0,
-    weibo INTEGER DEFAULT 0,
-    douyin INTEGER DEFAULT 0,
-    platforms_json TEXT DEFAULT '{}',
-    archive_weibo INTEGER DEFAULT 0,
-    sources_json TEXT DEFAULT '[]',
-    generated_at TEXT DEFAULT '',
-    output_dir TEXT DEFAULT '',
-    html_path TEXT DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS daily_topics (
-    date TEXT NOT NULL,
-    platform TEXT NOT NULL,
-    title TEXT NOT NULL,
-    record_time TEXT NOT NULL,
-    hour INTEGER DEFAULT 0,
-    label TEXT DEFAULT '无',
-    link TEXT DEFAULT '',
-    category TEXT DEFAULT '其他热点',
-    source TEXT DEFAULT '',
-    weibo_category TEXT DEFAULT '',
-    max_heat INTEGER,
-    rank INTEGER,
-    PRIMARY KEY (date, platform, title)
-);
-
-CREATE INDEX IF NOT EXISTS idx_daily_topics_date ON daily_topics(date);
-
-CREATE TABLE IF NOT EXISTS report_files (
-    date TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    ext TEXT NOT NULL,
-    size INTEGER DEFAULT 0,
-    content BLOB NOT NULL,
-    created_at TEXT DEFAULT '',
-    PRIMARY KEY (date, filename)
-);
 """
 
 
@@ -122,9 +79,10 @@ def init_db(db_path=DEFAULT_DB_PATH):
             return path
         with db_session(path) as conn:
             conn.execute("PRAGMA journal_mode = WAL")
+            for table in LEGACY_REPORT_TABLES:
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
             conn.executescript(SCHEMA)
             _ensure_column(conn, "realtime_batches", "platform_counts_json", "platform_counts_json TEXT DEFAULT '[]'")
-            _ensure_column(conn, "reports", "platforms_json", "platforms_json TEXT DEFAULT '{}'")
         _INITIALIZED_DBS.add(key)
     return path
 
@@ -281,208 +239,10 @@ def get_latest_snapshot(db_path=DEFAULT_DB_PATH):
     }
 
 
-def save_report_summary(summary, db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    platforms = summary.get("platforms")
-    if not isinstance(platforms, dict):
-        platforms = {}
-        if summary.get("weibo") is not None:
-            platforms["微博"] = int(summary.get("weibo") or 0)
-        if summary.get("douyin") is not None:
-            platforms["抖音"] = int(summary.get("douyin") or 0)
-    with db_session(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO reports(date, rows, weibo, douyin, platforms_json, archive_weibo, sources_json, generated_at, output_dir, html_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(date) DO UPDATE SET
-                rows = excluded.rows,
-                weibo = excluded.weibo,
-                douyin = excluded.douyin,
-                platforms_json = excluded.platforms_json,
-                archive_weibo = excluded.archive_weibo,
-                sources_json = excluded.sources_json,
-                generated_at = excluded.generated_at,
-                output_dir = excluded.output_dir,
-                html_path = excluded.html_path
-            """,
-            (
-                str(summary.get("date") or ""),
-                int(summary.get("rows") or 0),
-                int(summary.get("weibo") or 0),
-                int(summary.get("douyin") or 0),
-                json.dumps(platforms, ensure_ascii=False),
-                int(summary.get("archive_weibo") or 0),
-                json.dumps(summary.get("sources") or [], ensure_ascii=False),
-                str(summary.get("generated_at") or ""),
-                str(summary.get("output_dir") or ""),
-                str(summary.get("html") or ""),
-            ),
-        )
-
-
-def _report_row_to_summary(row):
-    try:
-        sources = json.loads(row["sources_json"] or "[]")
-    except Exception:
-        sources = []
-    try:
-        platforms = json.loads(row["platforms_json"] or "{}")
-    except Exception:
-        platforms = {}
-    if not isinstance(platforms, dict):
-        platforms = {}
-    if not platforms:
-        platforms = {}
-        if row["weibo"]:
-            platforms["微博"] = int(row["weibo"] or 0)
-        if row["douyin"]:
-            platforms["抖音"] = int(row["douyin"] or 0)
-    return {
-        "date": row["date"],
-        "rows": row["rows"],
-        "weibo": row["weibo"],
-        "douyin": row["douyin"],
-        "platforms": platforms,
-        "archive_weibo": row["archive_weibo"],
-        "sources": sources,
-        "generated_at": row["generated_at"],
-        "output_dir": row["output_dir"],
-        "html": row["html_path"],
-    }
-
-
-def get_report_summaries(db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    with db_session(db_path) as conn:
-        rows = conn.execute("SELECT * FROM reports ORDER BY date DESC").fetchall()
-    return {row["date"]: _report_row_to_summary(row) for row in rows}
-
-
-def get_latest_report_summary(db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    with db_session(db_path) as conn:
-        row = conn.execute("SELECT * FROM reports ORDER BY date DESC LIMIT 1").fetchone()
-    return _report_row_to_summary(row) if row is not None else None
-
-
-def count_reports(db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    with db_session(db_path) as conn:
-        return conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0]
-
-
-def save_daily_topics(df, date_str, db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    records = []
-    for row in df.to_dict("records"):
-        heat = row.get("最高热度")
-        rank = row.get("可解析榜单排名")
-        records.append(
-            (
-                date_str,
-                str(row.get("平台") or ""),
-                str(row.get("标题") or ""),
-                str(row.get("记录时间") or ""),
-                int(row.get("小时") or 0),
-                str(row.get("标签") or "无"),
-                str(row.get("链接") or ""),
-                str(row.get("主题分类") or "其他热点"),
-                str(row.get("主数据源") or ""),
-                "" if pd.isna(row.get("微博分类")) else str(row.get("微博分类") or ""),
-                None if pd.isna(heat) else int(heat),
-                None if pd.isna(rank) else int(rank),
-            )
-        )
-    with db_session(db_path) as conn:
-        conn.execute("DELETE FROM daily_topics WHERE date = ?", (date_str,))
-        conn.executemany(
-            "INSERT OR REPLACE INTO daily_topics"
-            "(date, platform, title, record_time, hour, label, link, category, source, weibo_category, max_heat, rank) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            records,
-        )
-    return len(records)
-
-
-def save_report_files(date_str, file_paths, db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    rows = []
-    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for file_path in file_paths:
-        path = Path(file_path)
-        if not path.is_file():
-            continue
-        content = path.read_bytes()
-        rows.append(
-            (
-                str(date_str),
-                path.name,
-                path.suffix.lower().lstrip("."),
-                len(content),
-                sqlite3.Binary(content),
-                created_at,
-            )
-        )
-    with db_session(db_path) as conn:
-        conn.execute("DELETE FROM report_files WHERE date = ?", (str(date_str),))
-        conn.executemany(
-            "INSERT INTO report_files(date, filename, ext, size, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
-    return len(rows)
-
-
-def list_report_files(date_str=None, db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    with db_session(db_path) as conn:
-        if date_str:
-            rows = conn.execute(
-                "SELECT date, filename, ext, size FROM report_files WHERE date = ? ORDER BY filename",
-                (str(date_str),),
-            ).fetchall()
-        else:
-            rows = conn.execute("SELECT date, filename, ext, size FROM report_files ORDER BY date DESC, filename").fetchall()
-    return [
-        {
-            "date": row["date"],
-            "name": row["filename"],
-            "ext": row["ext"],
-            "size": row["size"],
-            "url": f"/files/{row['date']}/{quote(row['filename'])}",
-        }
-        for row in rows
-    ]
-
-
-def get_report_files_by_date(db_path=DEFAULT_DB_PATH):
-    grouped = {}
-    for item in list_report_files(None, db_path):
-        grouped.setdefault(item["date"], []).append(
-            {"name": item["name"], "ext": item["ext"], "size": item["size"], "url": item["url"]}
-        )
-    return grouped
-
-
-def get_report_file(date_str, filename, db_path=DEFAULT_DB_PATH):
-    init_db(db_path)
-    with db_session(db_path) as conn:
-        row = conn.execute(
-            "SELECT filename, ext, content FROM report_files WHERE date = ? AND filename = ?",
-            (str(date_str), str(filename)),
-        ).fetchone()
-    if row is None:
-        return None
-    return {"name": row["filename"], "ext": row["ext"], "content": bytes(row["content"])}
-
-
 def get_db_stats(db_path=DEFAULT_DB_PATH):
     init_db(db_path)
     with db_session(db_path) as conn:
         return {
             "batches": conn.execute("SELECT COUNT(*) FROM realtime_batches").fetchone()[0],
             "realtime_items": conn.execute("SELECT COUNT(*) FROM realtime_items").fetchone()[0],
-            "reports": conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0],
-            "daily_topics": conn.execute("SELECT COUNT(*) FROM daily_topics").fetchone()[0],
-            "report_files": conn.execute("SELECT COUNT(*) FROM report_files").fetchone()[0],
         }

@@ -11,7 +11,6 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/api": { target: backend, changeOrigin: true },
-      "/files": { target: backend, changeOrigin: true },
     },
   },
 });

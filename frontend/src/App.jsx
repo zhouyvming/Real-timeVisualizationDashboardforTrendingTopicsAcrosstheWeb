@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { apiGet, apiPost } from "./api.js";
 import { fmt, platformColor } from "./utils.js";
 import {
@@ -10,7 +10,6 @@ import {
   CategoryHeatmap,
   WordCloud,
   RealtimeTable,
-  SchedulePanel,
   LogsPanel,
 } from "./components.jsx";
 
@@ -42,25 +41,13 @@ function sameRealtime(prev, next) {
   );
 }
 
-function sameStatus(prev, next) {
-  if (!prev || !next) return false;
-  const { now: _prevNow, ...prevRest } = prev;
-  const { now: _nextNow, ...nextRest } = next;
-  return JSON.stringify(prevRest) === JSON.stringify(nextRest);
-}
-
 export default function App() {
   const [realtime, setRealtime] = useState(null);
-  const [status, setStatus] = useState(null);
   const [logs, setLogs] = useState({ live: [], file: [] });
   const [search, setSearch] = useState("");
   const [platform, setPlatform] = useState("");
-  const [scheduleEvery, setScheduleEvery] = useState(10);
-  const [scheduleMsg, setScheduleMsg] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [connectionError, setConnectionError] = useState("");
-  const runnerTimer = useRef(null);
-  const scheduleEdited = useRef(false);
 
   async function fetchRealtime() {
     try {
@@ -69,15 +56,6 @@ export default function App() {
       setConnectionError("");
     } catch (e) {
       setConnectionError(e.message);
-    }
-  }
-
-  async function fetchStatus() {
-    try {
-      const data = await apiGet("/api/status");
-      setStatus((prev) => (sameStatus(prev, data) ? prev : data));
-    } catch (e) {
-      /* keep previous status */
     }
   }
 
@@ -92,55 +70,18 @@ export default function App() {
 
   useEffect(() => {
     fetchRealtime();
-    fetchStatus();
     fetchLogs();
     const t1 = setInterval(() => {
       if (!document.hidden) fetchRealtime();
     }, 8000);
     const t2 = setInterval(() => {
-      if (document.hidden) return;
-      fetchStatus();
-      fetchLogs();
+      if (!document.hidden) fetchLogs();
     }, 15000);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
-      if (runnerTimer.current) {
-        clearInterval(runnerTimer.current);
-        runnerTimer.current = null;
-      }
     };
   }, []);
-
-  useEffect(() => {
-    const aa = status && status.auto_archive;
-    if (aa && aa.interval_minutes && !scheduleEdited.current) {
-      setScheduleEvery(aa.interval_minutes);
-    }
-  }, [status]);
-
-  function startRunnerPolling() {
-    if (runnerTimer.current) return;
-    runnerTimer.current = setInterval(async () => {
-      let latest = null;
-      try {
-        latest = await apiGet("/api/status");
-        setStatus((prev) => (sameStatus(prev, latest) ? prev : latest));
-      } catch (e) {
-        /* ignore */
-      }
-      fetchLogs();
-      if (latest && latest.runner && !latest.runner.running) {
-        clearInterval(runnerTimer.current);
-        runnerTimer.current = null;
-        fetchLogs();
-      }
-    }, 2000);
-  }
-
-  useEffect(() => {
-    if (status && status.runner && status.runner.running) startRunnerPolling();
-  }, [status]);
 
   const items = (realtime && realtime.items) || [];
   const stats = (realtime && realtime.stats) || {};
@@ -178,8 +119,6 @@ export default function App() {
       .sort((a, b) => b.heat - a.heat);
   }, [items, search, platform]);
 
-  const latest = status && status.latest;
-  const archivedRows = latest && latest.summary && latest.summary.rows != null ? latest.summary.rows : null;
   const badgeState = connectionError
     ? "off"
     : realtime && realtime.error
@@ -198,10 +137,6 @@ export default function App() {
       : realtime && realtime.updated_at
         ? "实时连接"
         : "连接中";
-  const autoArchive = status && status.auto_archive;
-  const archiveInterval = (autoArchive && autoArchive.interval_minutes) || 10;
-  const archiveHint =
-    autoArchive && autoArchive.enabled ? `运行期每 ${archiveInterval} 分钟自动更新` : "运行期自动更新已暂停";
   const alertText = connectionError
     ? `无法连接后端服务：${connectionError}`
     : realtime && realtime.error
@@ -220,38 +155,6 @@ export default function App() {
       setConnectionError(e.message);
     }
     setRefreshing(false);
-  }
-
-  async function handleRun() {
-    try {
-      await apiPost("/api/run");
-      await fetchStatus();
-      startRunnerPolling();
-    } catch (e) {
-      setScheduleMsg(e.message);
-    }
-  }
-
-  async function handleSchedule(action) {
-    setScheduleMsg("处理中…");
-    try {
-      if (action === "install") {
-        const every = Number(scheduleEvery);
-        if (!every || every < 1 || every > 1440) {
-          setScheduleMsg("请输入 1 到 1440 之间的分钟数");
-          return;
-        }
-        await apiPost("/api/auto-archive", { enabled: true, minutes: every });
-        setScheduleMsg(`已设置：项目运行期间每 ${every} 分钟自动更新`);
-      } else if (action === "toggle") {
-        const next = !(autoArchive && autoArchive.enabled);
-        await apiPost("/api/auto-archive", { enabled: next });
-        setScheduleMsg(next ? "已恢复运行期自动更新" : "已暂停运行期自动更新");
-      }
-      await fetchStatus();
-    } catch (e) {
-      setScheduleMsg(e.message);
-    }
   }
 
   return (
@@ -301,11 +204,6 @@ export default function App() {
                   <small>占比 {((p.share || 0) * 100).toFixed(1)}%</small>
                 </div>
               ))}
-              <div className="metric amber">
-                <span>已归档</span>
-                <b>{archivedRows != null ? fmt(archivedRows) : "—"}</b>
-                <small>{latest ? latest.date : "暂无报告"}</small>
-              </div>
             </div>
           </Panel>
           <Panel title="平台实时榜" en="PLATFORM TOP 10" className="rank-panel grow">
@@ -395,28 +293,13 @@ export default function App() {
           </div>
         </Panel>
 
-        <div className="lower-right">
-          <SchedulePanel
-            autoArchive={autoArchive}
-            runner={status && status.runner}
-            scheduleEvery={scheduleEvery}
-            setScheduleEvery={(v) => {
-              scheduleEdited.current = true;
-              setScheduleEvery(v);
-            }}
-            scheduleMsg={scheduleMsg}
-            onInstall={() => handleSchedule("install")}
-            onToggle={() => handleSchedule("toggle")}
-            onRun={handleRun}
-          />
-          <Panel title="运行日志" en="SYSTEM LOG" className="logs-panel">
-            <LogsPanel logs={logs} />
-          </Panel>
-        </div>
+        <Panel title="运行日志" en="SYSTEM LOG" className="logs-panel">
+          <LogsPanel logs={logs} />
+        </Panel>
       </section>
 
       <footer className="hud-foot">
-        <span>数据源：微博 / 抖音 / 百度 / 头条 / B站 公开实时热搜接口 · SQLite 存储 data/hotsearch.db · {archiveHint}</span>
+        <span>数据源：微博 / 抖音 / 百度 / 头条 / B站 公开实时热搜接口 · SQLite 存储 data/hotsearch.db</span>
         <span>实时热榜每 {realtime ? realtime.interval || 60 : 60} 秒采集 · 仅项目运行期间生效 · 仅供观察参考</span>
       </footer>
     </div>

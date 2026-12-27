@@ -1,9 +1,4 @@
-pandas
-matplotlib
 jieba
-python-docx
-openpyxl
-wordcloud
 requests
 fastapi
 uvicorn

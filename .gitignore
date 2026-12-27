@@ -3,9 +3,8 @@
 __pycache__/
 *.py[cod]
 
-# Runtime data and generated deliverables.
+# Runtime data and logs.
 data/
-output/
 logs/
 
 # Frontend
