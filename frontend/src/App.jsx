@@ -6,9 +6,8 @@ import {
   WorldMap,
   PlatformRankPanel,
   CrossPlatformTop,
-  LineChart,
   DonutChart,
-  CategoryBars,
+  CategoryHeatmap,
   WordCloud,
   RealtimeTable,
   SchedulePanel,
@@ -269,7 +268,7 @@ export default function App() {
 
       <section className="stage">
         <div className="col side">
-          <Panel title="平台实时概览" en="PLATFORM OVERVIEW" className="kpi-panel">
+          <Panel title="平台实时概览" en="PLATFORM OVERVIEW" className="kpi-panel top-panel">
             <div className="kpi-grid">
               <div className="metric cyan">
                 <span>实时话题</span>
@@ -293,8 +292,8 @@ export default function App() {
           <Panel title="平台实时榜" en="PLATFORM TOP 10" className="rank-panel grow">
             <PlatformRankPanel platforms={platformStats} tops={tops} />
           </Panel>
-          <Panel title="热度衰减曲线" en="HEAT DECAY CURVE" className="chart-panel">
-            <LineChart items={items} platforms={platformStats} />
+          <Panel title="主题热力分布" en="CATEGORY HEATMAP" className="heat-panel">
+            <CategoryHeatmap categories={stats.categories} platforms={platformStats} />
           </Panel>
         </div>
 
@@ -307,13 +306,10 @@ export default function App() {
           >
             <WorldMap stats={stats} />
           </Panel>
-          <Panel title="主题热度分布" en="CATEGORY MATRIX" className="chart-panel">
-            <CategoryBars categories={stats.categories} platforms={platformStats} />
-          </Panel>
         </div>
 
         <div className="col side">
-          <Panel title="平台声量占比" en="PLATFORM SHARE" className="chart-panel">
+          <Panel title="平台声量占比" en="PLATFORM SHARE" className="chart-panel donut-panel top-panel">
             <DonutChart stats={stats} />
           </Panel>
           <Panel

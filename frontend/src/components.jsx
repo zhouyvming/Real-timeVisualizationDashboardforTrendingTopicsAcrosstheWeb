@@ -180,88 +180,6 @@ export function RankList({ items }) {
   ));
 }
 
-export function LineChart({ items, platforms }) {
-  const list = items || [];
-  const names = platforms && platforms.length
-    ? platforms.map((p) => (typeof p === "string" ? p : p.name))
-    : Array.from(new Set(list.map((i) => i.platform)));
-  const series = names
-    .map((name) => ({
-      name,
-      color: platformColor(name).hex,
-      data: list.filter((i) => i.platform === name).sort((a, b) => b.heat - a.heat).slice(0, 10),
-    }))
-    .filter((s) => s.data.length);
-  if (!series.length) return <div className="empty">暂无数据</div>;
-  const W = 420;
-  const H = 176;
-  const PL = 38;
-  const PR = 12;
-  const PT = 14;
-  const PB = 24;
-  const max = Math.max(1, ...series.flatMap((s) => s.data.map((x) => x.heat)));
-  const px = (i) => PL + (i * (W - PL - PR)) / 9;
-  const py = (v) => PT + (1 - v / max) * (H - PT - PB);
-  const line = (arr) => arr.map((it, i) => `${i ? "L" : "M"}${px(i).toFixed(1)},${py(it.heat).toFixed(1)}`).join(" ");
-  const area = (arr) => `${line(arr)} L${px(arr.length - 1).toFixed(1)},${H - PB} L${px(0).toFixed(1)},${H - PB} Z`;
-  const grid = [0, 0.25, 0.5, 0.75, 1];
-  return (
-    <div className="line-chart">
-      <div className="chart-legend">
-        {series.map((s) => (
-          <span key={s.name}>
-            <i className="legend-dot" style={{ background: s.color, boxShadow: `0 0 8px ${s.color}` }} />
-            {s.name}
-          </span>
-        ))}
-      </div>
-      <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
-        <defs>
-          {series.map((s, idx) => (
-            <linearGradient key={s.name} id={`lineArea${idx}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={s.color} stopOpacity="0.3" />
-              <stop offset="100%" stopColor={s.color} stopOpacity="0" />
-            </linearGradient>
-          ))}
-        </defs>
-        {grid.map((g) => {
-          const y = py(max * g);
-          return (
-            <g key={g}>
-              <line x1={PL} x2={W - PR} y1={y} y2={y} className="grid-line" />
-              <text x={PL - 6} y={y + 3} textAnchor="end" className="axis-text">
-                {heat(max * g)}
-              </text>
-            </g>
-          );
-        })}
-        {[0, 2, 4, 6, 8, 9].map((i) => (
-          <text key={i} x={px(i)} y={H - 7} textAnchor="middle" className="axis-text">
-            #{i + 1}
-          </text>
-        ))}
-        {series.map((s, idx) => (
-          <g key={s.name}>
-            <path d={area(s.data)} fill={`url(#lineArea${idx})`} />
-            <path
-              d={line(s.data)}
-              fill="none"
-              stroke={s.color}
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              style={{ filter: `drop-shadow(0 0 4px ${s.color})` }}
-            />
-            {s.data.map((it, i) => (
-              <circle key={i} cx={px(i)} cy={py(it.heat)} r="2.4" fill={s.color} style={{ filter: `drop-shadow(0 0 4px ${s.color})` }} />
-            ))}
-          </g>
-        ))}
-      </svg>
-    </div>
-  );
-}
-
 export function DonutChart({ stats }) {
   let entries = (stats.platforms || []).map((p) => ({ name: p.name, count: p.count || 0 }));
   if (!entries.length) {
@@ -326,7 +244,7 @@ export function DonutChart({ stats }) {
   );
 }
 
-export function CategoryBars({ categories, platforms }) {
+export function CategoryHeatmap({ categories, platforms }) {
   const cats = categories || [];
   if (!cats.length) return <div className="empty">暂无数据</div>;
   const names = platforms && platforms.length
@@ -335,23 +253,34 @@ export function CategoryBars({ categories, platforms }) {
   const totals = cats.map((c) => (c.total != null ? c.total : names.reduce((s, n) => s + ((c.counts && c.counts[n]) || 0), 0)));
   const max = Math.max(1, ...totals);
   return (
-    <div className="cat-bars">
+    <div className="heat-tiles">
       {cats.map((c, idx) => {
         const total = totals[idx];
         const counts = c.counts || {};
+        const heat = total / max;
+        const dominant = names.reduce((best, name) => ((counts[name] || 0) > (counts[best] || 0) ? name : best), names[0] || "");
+        const color = platformColor(dominant);
+        const alpha = Math.round(22 + heat * 48).toString(16).padStart(2, "0");
         return (
-          <div className="cat-row" key={c.name}>
-            <span className="cat-name">{c.name}</span>
-            <div className="cat-track">
-              <div className="cat-fill" style={{ width: `${Math.max(4, (total * 100) / max)}%` }}>
-                {names.map((name) => {
-                  const value = counts[name] || 0;
-                  if (!value) return null;
-                  return <i key={name} title={`${name} ${value}`} style={{ width: `${(value * 100) / total}%`, background: platformColor(name).hex }} />;
-                })}
-              </div>
+          <div
+            className="heat-tile"
+            key={c.name}
+            style={{
+              borderColor: `${color.hex}66`,
+              background: `linear-gradient(135deg, ${color.hex}${alpha}, rgba(4, 14, 28, 0.72))`,
+            }}
+          >
+            <div className="heat-tile-head">
+              <span className="heat-tile-name" title={c.name}>{c.name}</span>
+              <b style={{ color: color.hex }}>{total}</b>
             </div>
-            <b className="cat-val">{total}</b>
+            <div className="heat-tile-bar">
+              {names.map((name) => {
+                const value = counts[name] || 0;
+                if (!value) return null;
+                return <i key={name} title={`${name} ${value}`} style={{ width: `${(value * 100) / total}%`, background: platformColor(name).hex }} />;
+              })}
+            </div>
           </div>
         );
       })}
