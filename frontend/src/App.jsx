@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost } from "./api.js";
-import { fmt } from "./utils.js";
+import { fmt, platformColor } from "./utils.js";
 import {
   Panel,
   WorldMap,
-  RankList,
+  PlatformRankPanel,
+  CrossPlatformTop,
   LineChart,
   DonutChart,
   CategoryBars,
@@ -120,6 +121,15 @@ export default function App() {
 
   const items = (realtime && realtime.items) || [];
   const stats = (realtime && realtime.stats) || {};
+  const platformStats =
+    stats.platforms && stats.platforms.length
+      ? stats.platforms
+      : [
+          { name: "微博", count: stats.weibo || 0, share: 0 },
+          { name: "抖音", count: stats.douyin || 0, share: 0 },
+        ].filter((p) => p.count);
+  const platformNames = platformStats.map((p) => p.name);
+  const tops = (realtime && realtime.tops) || {};
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items
@@ -224,7 +234,7 @@ export default function App() {
           </div>
           <div>
             <h1>
-              微博 × 抖音 <em>实时热点态势感知</em>
+              全网热点 <em>实时态势感知</em>
             </h1>
           </div>
         </div>
@@ -264,18 +274,15 @@ export default function App() {
               <div className="metric cyan">
                 <span>实时话题</span>
                 <b>{fmt(stats.total)}</b>
-                <small>去重总数</small>
+                <small>多平台去重</small>
               </div>
-              <div className="metric red">
-                <span>微博</span>
-                <b>{fmt(stats.weibo)}</b>
-                <small>实时热度</small>
-              </div>
-              <div className="metric teal">
-                <span>抖音</span>
-                <b>{fmt(stats.douyin)}</b>
-                <small>实时热度</small>
-              </div>
+              {platformStats.map((p) => (
+                <div className={`metric ${platformColor(p.name).cls}`} key={p.name}>
+                  <span>{p.name}</span>
+                  <b>{fmt(p.count)}</b>
+                  <small>占比 {((p.share || 0) * 100).toFixed(1)}%</small>
+                </div>
+              ))}
               <div className="metric amber">
                 <span>已归档</span>
                 <b>{archivedRows != null ? fmt(archivedRows) : "—"}</b>
@@ -283,18 +290,11 @@ export default function App() {
               </div>
             </div>
           </Panel>
-          <Panel
-            title="微博实时榜"
-            en="WEIBO TOP 10"
-            className="rank-panel grow"
-            extra={<span className="panel-tag red">WEIBO</span>}
-          >
-            <div className="rank-list">
-              <RankList items={(realtime && realtime.top_weibo ? realtime.top_weibo : []).slice(0, 10)} />
-            </div>
+          <Panel title="平台实时榜" en="PLATFORM TOP 10" className="rank-panel grow">
+            <PlatformRankPanel platforms={platformStats} tops={tops} />
           </Panel>
           <Panel title="热度衰减曲线" en="HEAT DECAY CURVE" className="chart-panel">
-            <LineChart items={items} />
+            <LineChart items={items} platforms={platformStats} />
           </Panel>
         </div>
 
@@ -308,7 +308,7 @@ export default function App() {
             <WorldMap stats={stats} />
           </Panel>
           <Panel title="主题热度分布" en="CATEGORY MATRIX" className="chart-panel">
-            <CategoryBars categories={stats.categories} />
+            <CategoryBars categories={stats.categories} platforms={platformStats} />
           </Panel>
         </div>
 
@@ -317,13 +317,13 @@ export default function App() {
             <DonutChart stats={stats} />
           </Panel>
           <Panel
-            title="抖音实时榜"
-            en="DOUYIN TOP 10"
+            title="全平台精选 TOP 10"
+            en="CROSS-PLATFORM PICKS"
             className="rank-panel grow"
-            extra={<span className="panel-tag teal">DOUYIN</span>}
+            extra={<span className="panel-tag cyan">ALL</span>}
           >
             <div className="rank-list">
-              <RankList items={(realtime && realtime.top_douyin ? realtime.top_douyin : []).slice(0, 10)} />
+              <CrossPlatformTop platforms={platformStats} tops={tops} />
             </div>
           </Panel>
           <Panel title="热词脉冲" en="KEYWORD PULSE" className="word-panel">
@@ -349,8 +349,11 @@ export default function App() {
               />
               <select id="platformFilter" value={platform} onChange={(e) => setPlatform(e.target.value)}>
                 <option value="">全部平台</option>
-                <option value="微博">微博</option>
-                <option value="抖音">抖音</option>
+                {platformNames.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
               </select>
               <span id="tableCount" className="count">
                 {filteredItems.length} 条
@@ -403,7 +406,7 @@ export default function App() {
       </section>
 
       <footer className="hud-foot">
-        <span>数据源：微博 / 抖音公开实时热搜接口 · SQLite 存储 data/hotsearch.db · {archiveHint}</span>
+        <span>数据源：微博 / 抖音 / 百度 / 头条 / B站 公开实时热搜接口 · SQLite 存储 data/hotsearch.db · {archiveHint}</span>
         <span>实时热榜每 {realtime ? realtime.interval || 60 : 60} 秒采集 · 仅项目运行期间生效 · 仅供观察参考</span>
       </footer>
     </div>

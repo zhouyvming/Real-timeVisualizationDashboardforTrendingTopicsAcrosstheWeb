@@ -1,4 +1,5 @@
-import { heat, safeUrl, fmt } from "./utils.js";
+import { useEffect, useState } from "react";
+import { heat, safeUrl, fmt, platformColor } from "./utils.js";
 import { WORLD_OUTLINE, WORLD_DOTS, CITIES } from "./worldMap.js";
 
 export function Panel({ title, en, className = "", extra, children }) {
@@ -90,11 +91,71 @@ export function WorldMap({ stats }) {
       </div>
       <div className="map-overlay tr">LAT 39.9°N / LON 116.4°E</div>
       <div className="map-overlay bl">
-        实时话题 {fmt(stats.total)} · 微博 {fmt(stats.weibo)} / 抖音 {fmt(stats.douyin)}
+        实时话题 {fmt(stats.total)} · {stats.platforms && stats.platforms.length ? stats.platforms.map((p) => `${p.name} ${fmt(p.count)}`).join(" / ") : `微博 ${fmt(stats.weibo)} / 抖音 ${fmt(stats.douyin)}`}
       </div>
       <div className="map-overlay br">SYNC &lt; 60s</div>
     </div>
   );
+}
+
+export function PlatformRankPanel({ platforms, tops }) {
+  const names = (platforms && platforms.length ? platforms.map((p) => (typeof p === "string" ? p : p.name)) : Object.keys(tops || {}));
+  const [active, setActive] = useState(names.includes("微博") ? "微博" : names[0] || "");
+  useEffect(() => {
+    if (!names.includes(active)) setActive(names.includes("微博") ? "微博" : names[0] || "");
+  }, [names.join("|")]);
+  return (
+    <>
+      <div className="platform-tabs">
+        {names.map((name) => (
+          <button
+            key={name}
+            className={name === active ? "active" : ""}
+            style={name === active ? { borderColor: platformColor(name).hex, color: platformColor(name).hex } : undefined}
+            onClick={() => setActive(name)}
+          >
+            {name}
+          </button>
+        ))}
+      </div>
+      <div className="rank-list">
+        <RankList items={((tops && tops[active]) || []).slice(0, 10)} />
+      </div>
+    </>
+  );
+}
+
+export function CrossPlatformTop({ platforms, tops }) {
+  const names = platforms && platforms.length
+    ? platforms.map((p) => (typeof p === "string" ? p : p.name))
+    : Object.keys(tops || {});
+  const items = [];
+  names.forEach((name) => {
+    ((tops && tops[name]) || []).slice(0, 2).forEach((it) => {
+      items.push({ ...it, platform: it.platform || name });
+    });
+  });
+  if (!items.length) return <div className="empty">暂无实时数据</div>;
+  return items.map((it, i) => {
+    const color = platformColor(it.platform);
+    return (
+      <div className="rank-item" key={`${it.platform}-${it.title}-${i}`}>
+        <span className={`rank-no ${i < 3 ? "top" : ""}`}>{String(i + 1).padStart(2, "0")}</span>
+        <div className="rank-main">
+          <a href={safeUrl(it.link)} target="_blank" rel="noopener noreferrer" title={it.title}>
+            {it.title}
+          </a>
+          <div className="rank-meta">
+            <span className={`pill ${color.cls}`}>{it.platform}</span>
+          </div>
+        </div>
+        <div className="rank-heat">
+          <b style={{ color: color.hex }}>{heat(it.heat)}</b>
+          <small>HEAT</small>
+        </div>
+      </div>
+    );
+  });
 }
 
 export function RankList({ items }) {
@@ -108,64 +169,60 @@ export function RankList({ items }) {
           {it.title}
         </a>
         <div className="rank-bar">
-          <i style={{ width: `${Math.max(6, ((it.heat || 0) * 100) / max)}%` }} />
+          <i style={{ width: `${Math.max(6, ((it.heat || 0) * 100) / max)}%`, background: `linear-gradient(90deg, ${platformColor(it.platform).hex}, #ffd27a)` }} />
         </div>
       </div>
       <div className="rank-heat">
-        <b>{heat(it.heat)}</b>
+        <b style={{ color: platformColor(it.platform).hex }}>{heat(it.heat)}</b>
         <small>HEAT</small>
       </div>
     </div>
   ));
 }
 
-export function LineChart({ items }) {
+export function LineChart({ items, platforms }) {
   const list = items || [];
-  const top = (platform) =>
-    list
-      .filter((i) => i.platform === platform)
-      .sort((a, b) => b.heat - a.heat)
-      .slice(0, 10);
-  const weibo = top("微博");
-  const douyin = top("抖音");
-  if (!weibo.length && !douyin.length) return <div className="empty">暂无数据</div>;
+  const names = platforms && platforms.length
+    ? platforms.map((p) => (typeof p === "string" ? p : p.name))
+    : Array.from(new Set(list.map((i) => i.platform)));
+  const series = names
+    .map((name) => ({
+      name,
+      color: platformColor(name).hex,
+      data: list.filter((i) => i.platform === name).sort((a, b) => b.heat - a.heat).slice(0, 10),
+    }))
+    .filter((s) => s.data.length);
+  if (!series.length) return <div className="empty">暂无数据</div>;
   const W = 420;
   const H = 176;
   const PL = 38;
   const PR = 12;
   const PT = 14;
   const PB = 24;
-  const max = Math.max(1, ...weibo.map((x) => x.heat), ...douyin.map((x) => x.heat));
+  const max = Math.max(1, ...series.flatMap((s) => s.data.map((x) => x.heat)));
   const px = (i) => PL + (i * (W - PL - PR)) / 9;
   const py = (v) => PT + (1 - v / max) * (H - PT - PB);
   const line = (arr) => arr.map((it, i) => `${i ? "L" : "M"}${px(i).toFixed(1)},${py(it.heat).toFixed(1)}`).join(" ");
-  const area = (arr) =>
-    arr.length
-      ? `${line(arr)} L${px(arr.length - 1).toFixed(1)},${H - PB} L${px(0).toFixed(1)},${H - PB} Z`
-      : "";
+  const area = (arr) => `${line(arr)} L${px(arr.length - 1).toFixed(1)},${H - PB} L${px(0).toFixed(1)},${H - PB} Z`;
   const grid = [0, 0.25, 0.5, 0.75, 1];
   return (
     <div className="line-chart">
       <div className="chart-legend">
-        <span>
-          <i className="legend-dot red" />
-          微博
-        </span>
-        <span>
-          <i className="legend-dot teal" />
-          抖音
-        </span>
+        {series.map((s) => (
+          <span key={s.name}>
+            <i className="legend-dot" style={{ background: s.color, boxShadow: `0 0 8px ${s.color}` }} />
+            {s.name}
+          </span>
+        ))}
       </div>
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
         <defs>
-          <linearGradient id="areaRed" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#ff4d6d" stopOpacity="0.34" />
-            <stop offset="100%" stopColor="#ff4d6d" stopOpacity="0" />
-          </linearGradient>
-          <linearGradient id="areaTeal" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#00e5ff" stopOpacity="0.32" />
-            <stop offset="100%" stopColor="#00e5ff" stopOpacity="0" />
-          </linearGradient>
+          {series.map((s, idx) => (
+            <linearGradient key={s.name} id={`lineArea${idx}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={s.color} stopOpacity="0.3" />
+              <stop offset="100%" stopColor={s.color} stopOpacity="0" />
+            </linearGradient>
+          ))}
         </defs>
         {grid.map((g) => {
           const y = py(max * g);
@@ -183,63 +240,65 @@ export function LineChart({ items }) {
             #{i + 1}
           </text>
         ))}
-        {weibo.length ? (
-          <>
-            <path d={area(weibo)} fill="url(#areaRed)" />
-            <path d={line(weibo)} className="line-path red" />
-            {weibo.map((it, i) => (
-              <circle key={i} cx={px(i)} cy={py(it.heat)} r="2.6" className="line-point red" />
+        {series.map((s, idx) => (
+          <g key={s.name}>
+            <path d={area(s.data)} fill={`url(#lineArea${idx})`} />
+            <path
+              d={line(s.data)}
+              fill="none"
+              stroke={s.color}
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              style={{ filter: `drop-shadow(0 0 4px ${s.color})` }}
+            />
+            {s.data.map((it, i) => (
+              <circle key={i} cx={px(i)} cy={py(it.heat)} r="2.4" fill={s.color} style={{ filter: `drop-shadow(0 0 4px ${s.color})` }} />
             ))}
-          </>
-        ) : null}
-        {douyin.length ? (
-          <>
-            <path d={area(douyin)} fill="url(#areaTeal)" />
-            <path d={line(douyin)} className="line-path teal" />
-            {douyin.map((it, i) => (
-              <circle key={i} cx={px(i)} cy={py(it.heat)} r="2.6" className="line-point teal" />
-            ))}
-          </>
-        ) : null}
+          </g>
+        ))}
       </svg>
     </div>
   );
 }
 
 export function DonutChart({ stats }) {
-  const weibo = stats.weibo || 0;
-  const douyin = stats.douyin || 0;
-  const total = weibo + douyin;
+  let entries = (stats.platforms || []).map((p) => ({ name: p.name, count: p.count || 0 }));
+  if (!entries.length) {
+    entries = [
+      { name: "微博", count: stats.weibo || 0 },
+      { name: "抖音", count: stats.douyin || 0 },
+    ].filter((e) => e.count);
+  }
+  const total = entries.reduce((sum, e) => sum + e.count, 0);
   const r = 52;
   const c = 2 * Math.PI * r;
-  const weiboLen = total ? (weibo / total) * c : 0;
-  const douyinLen = total ? (douyin / total) * c : 0;
-  const pct = (v) => (total ? ((v * 100) / total).toFixed(1) : "0.0");
+  let acc = 0;
+  const segs = entries.map((e) => {
+    const len = total ? (e.count / total) * c : 0;
+    const seg = { ...e, len, offset: -acc, color: platformColor(e.name).hex };
+    acc += len;
+    return seg;
+  });
   return (
     <div className="donut-wrap">
       <div className="donut-box">
         <svg viewBox="0 0 160 160">
           <circle cx="80" cy="80" r={r} className="donut-track" />
-          {total ? (
-            <>
-              <circle
-                cx="80"
-                cy="80"
-                r={r}
-                className="donut-seg weibo"
-                strokeDasharray={`${weiboLen} ${c - weiboLen}`}
-                strokeDashoffset="0"
-              />
-              <circle
-                cx="80"
-                cy="80"
-                r={r}
-                className="donut-seg douyin"
-                strokeDasharray={`${douyinLen} ${c - douyinLen}`}
-                strokeDashoffset={-weiboLen}
-              />
-            </>
-          ) : null}
+          {segs.map((s) => (
+            <circle
+              key={s.name}
+              cx="80"
+              cy="80"
+              r={r}
+              fill="none"
+              stroke={s.color}
+              strokeWidth="14"
+              strokeDasharray={`${s.len} ${c - s.len}`}
+              strokeDashoffset={s.offset}
+              style={{ filter: `drop-shadow(0 0 5px ${s.color})` }}
+            />
+          ))}
         </svg>
         <div className="donut-center">
           <b>{fmt(total)}</b>
@@ -247,22 +306,16 @@ export function DonutChart({ stats }) {
         </div>
       </div>
       <div className="donut-legend">
-        <div className="donut-row">
-          <span>
-            <i className="legend-dot red" />
-            微博
-          </span>
-          <b>{fmt(weibo)}</b>
-          <em>{pct(weibo)}%</em>
-        </div>
-        <div className="donut-row">
-          <span>
-            <i className="legend-dot teal" />
-            抖音
-          </span>
-          <b>{fmt(douyin)}</b>
-          <em>{pct(douyin)}%</em>
-        </div>
+        {segs.map((s) => (
+          <div className="donut-row" key={s.name}>
+            <span>
+              <i className="legend-dot" style={{ background: s.color, boxShadow: `0 0 8px ${s.color}` }} />
+              {s.name}
+            </span>
+            <b>{fmt(s.count)}</b>
+            <em>{total ? ((s.count * 100) / total).toFixed(1) : "0.0"}%</em>
+          </div>
+        ))}
         <div className="donut-row muted">
           <span>主题类别</span>
           <b>{fmt((stats.categories || []).length)}</b>
@@ -273,26 +326,30 @@ export function DonutChart({ stats }) {
   );
 }
 
-export function CategoryBars({ categories }) {
+export function CategoryBars({ categories, platforms }) {
   const cats = categories || [];
   if (!cats.length) return <div className="empty">暂无数据</div>;
-  const max = Math.max(1, ...cats.map((c) => c.weibo + c.douyin));
+  const names = platforms && platforms.length
+    ? platforms.map((p) => (typeof p === "string" ? p : p.name))
+    : Array.from(new Set(cats.flatMap((c) => Object.keys(c.counts || {}))));
+  const totals = cats.map((c) => (c.total != null ? c.total : names.reduce((s, n) => s + ((c.counts && c.counts[n]) || 0), 0)));
+  const max = Math.max(1, ...totals);
   return (
     <div className="cat-bars">
-      {cats.map((c) => {
-        const total = c.weibo + c.douyin;
-        const wp = total ? (c.weibo * 100) / total : 0;
+      {cats.map((c, idx) => {
+        const total = totals[idx];
+        const counts = c.counts || {};
         return (
           <div className="cat-row" key={c.name}>
             <span className="cat-name">{c.name}</span>
             <div className="cat-track">
-              <div
-                className="cat-fill"
-                style={{
-                  width: `${Math.max(4, (total * 100) / max)}%`,
-                  background: `linear-gradient(90deg,#ff4d6d 0 ${wp}%,#00e5ff ${wp}% 100%)`,
-                }}
-              />
+              <div className="cat-fill" style={{ width: `${Math.max(4, (total * 100) / max)}%` }}>
+                {names.map((name) => {
+                  const value = counts[name] || 0;
+                  if (!value) return null;
+                  return <i key={name} title={`${name} ${value}`} style={{ width: `${(value * 100) / total}%`, background: platformColor(name).hex }} />;
+                })}
+              </div>
             </div>
             <b className="cat-val">{total}</b>
           </div>
@@ -331,7 +388,7 @@ export function RealtimeTable({ items }) {
   return items.slice(0, 300).map((it, i) => (
     <tr key={`${it.platform}-${it.title}-${i}`}>
       <td>
-        <span className={`pill ${it.platform === "微博" ? "red" : "teal"}`}>{it.platform}</span>
+        <span className={`pill ${platformColor(it.platform).cls}`}>{it.platform}</span>
       </td>
       <td className="rank-cell">{it.rank ? String(it.rank).padStart(2, "0") : "—"}</td>
       <td>{it.category}</td>
@@ -446,10 +503,11 @@ export function HistoryPanel({ history }) {
           </a>
         );
       });
-    const meta =
-      summary.rows != null
-        ? `去重 ${summary.rows} 条 · 微博 ${summary.weibo ?? "—"} / 抖音 ${summary.douyin ?? "—"}`
-        : "历史交付物";
+    const platformCounts = summary.platforms || {};
+    const platformText = Object.keys(platformCounts).length
+      ? Object.entries(platformCounts).map(([name, count]) => `${name} ${count}`).join(" / ")
+      : `微博 ${summary.weibo ?? "—"} / 抖音 ${summary.douyin ?? "—"}`;
+    const meta = summary.rows != null ? `去重 ${summary.rows} 条 · ${platformText}` : "历史交付物";
     return (
       <div className="history-item" key={entry.date}>
         <div>

@@ -11,6 +11,7 @@ from generate_deliverables import (
     archive_from_fallback_rows,
     build_html,
     empty_archive_frame,
+    fetch_all_realtime,
     fetch_realtime_fallbacks,
     http_get_with_retry,
     json_for_script,
@@ -19,6 +20,7 @@ from generate_deliverables import (
     parse_run_date_arg,
     parse_total_pages,
     parse_weibo_archive_text,
+    platform_for_source,
     run_pipeline,
 )
 
@@ -56,7 +58,7 @@ def test_normalize_monitor_rows_filters_date_and_platform():
     rows = [
         {"source": "微", "title": "A", "link": "u1", "time": "时间：2026-06-15 08:00:00", "label": "新"},
         {"source": "抖", "title": "B", "link": "u2", "time": "时间：2026-06-15 08:05:00", "label": ""},
-        {"source": "百", "title": "C", "link": "u3", "time": "时间：2026-06-15 08:10:00", "label": ""},
+        {"source": "知", "title": "C", "link": "u3", "time": "时间：2026-06-15 08:10:00", "label": ""},
         {"source": "微", "title": "D", "link": "u4", "time": "时间：2026-06-14 23:59:59", "label": ""},
     ]
 
@@ -131,7 +133,7 @@ def test_run_pipeline_generates_outputs_with_injected_fetchers(tmp_path):
     assert get_report_summaries(db_path)["2026-06-15"]["rows"] == 2
     files = list_report_files("2026-06-15", db_path=db_path)
     assert {"html", "xlsx", "docx", "txt"} <= {item["ext"] for item in files}
-    html_record = get_report_file("2026-06-15", "2026-06-15_微博抖音热搜可视化大屏.html", db_path=db_path)
+    html_record = get_report_file("2026-06-15", "2026-06-15_全网热搜可视化大屏.html", db_path=db_path)
     assert html_record is not None
     html = html_record["content"].decode("utf-8")
     assert ".categories-panel{grid-area:categories;display:flex;flex-direction:column}" in html
@@ -164,7 +166,7 @@ def test_run_pipeline_preserves_existing_data_when_fetch_fails(tmp_path):
 
     assert get_report_summaries(db_path)["2026-06-15"] == before_summary
     assert get_db_stats(db_path) == before_stats
-    assert get_report_file("2026-06-15", "2026-06-15_微博抖音热搜可视化大屏.html", db_path=db_path) is not None
+    assert get_report_file("2026-06-15", "2026-06-15_全网热搜可视化大屏.html", db_path=db_path) is not None
 
 
 def test_parse_run_date_arg_help(capsys):
@@ -235,7 +237,7 @@ def test_build_html_uses_template_and_injects_payload():
 
     html = build_html("2026-06-15", payload)
 
-    assert "<title>2026-06-15 微博抖音热搜大屏</title>" in html
+    assert "<title>2026-06-15 全网热搜大屏</title>" in html
     assert "2026 / 06 / 15" in html
     assert ".categories-panel{grid-area:categories;display:flex;flex-direction:column}" in html
     assert "const DATA=" in html
@@ -360,3 +362,40 @@ def test_run_pipeline_uses_fallback_heat_when_archive_missing(tmp_path):
     note_record = get_report_file("2026-06-15", "数据来源与口径.txt", db_path=tmp_path / "data" / "hotsearch.db")
     assert note_record is not None
     assert "降级说明" in note_record["content"].decode("utf-8")
+
+
+def test_fetch_all_realtime_parses_multiple_platforms(tmp_path):
+    def fake_get(url, timeout=30, headers=None):
+        if "weibo.com" in url:
+            return _FakeResponse(payload={"data": {"realtime": [{"word": "微博热词", "num": 100, "label_name": "新", "realpos": 1}]}})
+        if "iesdouyin" in url:
+            return _FakeResponse(payload={"word_list": [{"word": "抖音热词", "hot_value": 200, "label": 3}]})
+        if "top.baidu.com" in url:
+            return _FakeResponse(
+                payload={
+                    "data": {
+                        "cards": [
+                            {"content": [{"content": [{"word": "百度热词", "hotScore": "300", "url": "https://baidu.test/a", "newHotName": "热", "index": 0}]}]}
+                        ]
+                    }
+                }
+            )
+        if "toutiao.com" in url:
+            return _FakeResponse(payload={"data": [{"Title": "头条热词", "HotValue": "400", "Url": "https://toutiao.test/a", "Label": "hot"}]})
+        if "bilibili.com" in url:
+            return _FakeResponse(payload={"list": [{"keyword": "B站热词", "heat_score": 500, "pos": 1}]})
+        raise AssertionError(url)
+
+    now = datetime(2026, 6, 15, 10, 30, 0, tzinfo=BEIJING_TZ)
+    rows, errors = fetch_all_realtime("2026-06-15", tmp_path, http_get=fake_get, now=now, write_snapshot=False)
+
+    assert errors == ""
+    by_platform = {platform_for_source(row["source"]): row for row in rows}
+    assert list(by_platform) == ["微博", "抖音", "百度", "头条", "B站"]
+    assert by_platform["百度"]["title"] == "百度热词"
+    assert by_platform["百度"]["heat"] == 300
+    assert by_platform["百度"]["rank"] == 1
+    assert by_platform["头条"]["title"] == "头条热词"
+    assert by_platform["头条"]["label"] == "热"
+    assert by_platform["B站"]["title"] == "B站热词"
+    assert by_platform["B站"]["heat"] == 500

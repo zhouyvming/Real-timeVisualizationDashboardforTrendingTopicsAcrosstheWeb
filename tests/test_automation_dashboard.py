@@ -253,3 +253,20 @@ def test_run_pipeline_rejects_concurrent_run(tmp_path):
             fetch_monitor=lambda date_str, raw_dir: [],
             fetch_archive=lambda date_str, raw_dir: None,
         )
+
+
+def test_build_realtime_snapshot_supports_multiple_platforms():
+    rows = [
+        {"source": "微", "title": "微博A", "link": "https://x/a", "time": "时间：2026-06-15 10:00:00", "label": "", "heat": 100, "rank": 1},
+        {"source": "百", "title": "百度B", "link": "https://x/b", "time": "时间：2026-06-15 10:00:00", "label": "热", "heat": 200, "rank": 1},
+        {"source": "头", "title": "头条C", "link": "https://x/c", "time": "时间：2026-06-15 10:00:00", "label": "", "heat": 300, "rank": 2},
+    ]
+
+    snapshot = backend_app.build_realtime_snapshot(rows)
+
+    assert snapshot["platforms"] == ["微博", "百度", "头条"]
+    assert [item["name"] for item in snapshot["stats"]["platforms"]] == ["微博", "百度", "头条"]
+    assert snapshot["tops"]["百度"][0]["title"] == "百度B"
+    assert snapshot["stats"]["total"] == 3
+    assert snapshot["stats"]["weibo"] == 1
+    assert snapshot["stats"]["douyin"] == 0

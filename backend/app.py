@@ -81,9 +81,9 @@ def build_realtime_snapshot(rows, errors="", interval=60):
     for row in rows or []:
         source = row.get("source")
         title = str(row.get("title") or "").strip()
-        if not title or source not in {"微", "抖"}:
+        platform = g.platform_for_source(source)
+        if not title or not platform:
             continue
-        platform = "微博" if source == "微" else "抖音"
         heat = int(row.get("heat") or 0)
         rank = row.get("rank")
         key = (platform, title)
@@ -101,14 +101,16 @@ def build_realtime_snapshot(rows, errors="", interval=60):
             items_by_key[key] = item
 
     items = list(items_by_key.values())
-    weibo = sorted(
-        [item for item in items if item["platform"] == "微博"],
-        key=lambda x: (-x["heat"], x["rank"] if isinstance(x["rank"], int) else 999, x["title"]),
-    )
-    douyin = sorted(
-        [item for item in items if item["platform"] == "抖音"],
-        key=lambda x: (-x["heat"], x["title"]),
-    )
+    platforms = g.ordered_platforms(item["platform"] for item in items)
+    grouped = {name: [] for name in platforms}
+    for item in items:
+        grouped.setdefault(item["platform"], []).append(item)
+    tops = {}
+    for name in platforms:
+        tops[name] = sorted(
+            grouped.get(name, []),
+            key=lambda x: (-x["heat"], x["rank"] if isinstance(x["rank"], int) else 999, x["title"]),
+        )[:20]
 
     keywords = []
     try:
@@ -119,10 +121,21 @@ def build_realtime_snapshot(rows, errors="", interval=60):
 
     category_map = {}
     for item in items:
-        entry = category_map.setdefault(item["category"], {"name": item["category"], "weibo": 0, "douyin": 0})
-        entry["weibo" if item["platform"] == "微博" else "douyin"] += 1
-    categories = sorted(category_map.values(), key=lambda x: -(x["weibo"] + x["douyin"]))
+        entry = category_map.setdefault(item["category"], {"name": item["category"], "total": 0, "counts": {}})
+        entry["counts"][item["platform"]] = entry["counts"].get(item["platform"], 0) + 1
+        entry["total"] += 1
+    categories = sorted(category_map.values(), key=lambda x: -x["total"])
 
+    total = len(items)
+    platform_stats = [
+        {
+            "name": name,
+            "count": len(grouped.get(name, [])),
+            "share": round(len(grouped.get(name, [])) / total, 4) if total else 0,
+        }
+        for name in platforms
+    ]
+    counts = {entry["name"]: entry["count"] for entry in platform_stats}
     now = g.format_beijing_time()
     return {
         "updated_at": now,
@@ -130,12 +143,15 @@ def build_realtime_snapshot(rows, errors="", interval=60):
         "interval": interval,
         "error": errors or "",
         "items": items,
-        "top_weibo": weibo[:20],
-        "top_douyin": douyin[:20],
+        "platforms": platforms,
+        "tops": tops,
+        "top_weibo": tops.get("微博", []),
+        "top_douyin": tops.get("抖音", []),
         "stats": {
-            "total": len(items),
-            "weibo": len(weibo),
-            "douyin": len(douyin),
+            "total": total,
+            "platforms": platform_stats,
+            "weibo": counts.get("微博", 0),
+            "douyin": counts.get("抖音", 0),
             "categories": categories,
             "keywords": keywords,
         },
@@ -158,9 +174,11 @@ class RealtimeCollector:
             "interval": self.interval,
             "error": "",
             "items": [],
+            "platforms": [],
+            "tops": {},
             "top_weibo": [],
             "top_douyin": [],
-            "stats": {"total": 0, "weibo": 0, "douyin": 0, "categories": [], "keywords": []},
+            "stats": {"total": 0, "platforms": [], "weibo": 0, "douyin": 0, "categories": [], "keywords": []},
         }
         try:
             stored = store.get_latest_snapshot(self.db_path)
@@ -172,16 +190,10 @@ class RealtimeCollector:
     def _default_fetch(self):
         raw_dir = self.root / "data"
         date_str = g.get_run_date()
-        rows = []
-        errors = []
-        for name, fetcher in (("微博", g.fetch_weibo_realtime), ("抖音", g.fetch_douyin_realtime)):
-            try:
-                rows.extend(fetcher(date_str, raw_dir, write_snapshot=False))
-            except Exception as exc:
-                errors.append(f"{name}实时接口失败：{exc}")
+        rows, errors = g.fetch_all_realtime(date_str, raw_dir, write_snapshot=False)
         if not rows:
-            raise RuntimeError("；".join(errors) or "实时接口未返回数据")
-        return rows, "；".join(errors)
+            raise RuntimeError(errors or "实时接口未返回数据")
+        return rows, errors
 
     def _fetch(self):
         if self._fetcher is None:

@@ -11,3 +11,13 @@ export const safeUrl = (u) => {
   const s = String(u || "").trim();
   return /^https?:\/\//i.test(s) ? s : "#";
 };
+
+export const PLATFORM_COLORS = {
+  微博: { cls: "red", hex: "#ff4d6d" },
+  抖音: { cls: "teal", hex: "#00e5ff" },
+  百度: { cls: "blue", hex: "#4f9dff" },
+  头条: { cls: "orange", hex: "#ff9f43" },
+  B站: { cls: "pink", hex: "#ff7ab8" },
+};
+
+export const platformColor = (name) => PLATFORM_COLORS[name] || { cls: "muted", hex: "#8b9bb4" };

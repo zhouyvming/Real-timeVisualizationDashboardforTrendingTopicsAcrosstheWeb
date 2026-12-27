@@ -41,11 +41,28 @@ ARCHIVE_URL_TEMPLATE = "https://raw.githubusercontent.com/lxw15337674/weibo-tren
 ARCHIVE_REPO_URL_TEMPLATE = "https://github.com/lxw15337674/weibo-trending-hot-history/blob/master/archives/{date}.md"
 WEIBO_REALTIME_URL = "https://weibo.com/ajax/side/hotSearch"
 DOUYIN_REALTIME_URL = "https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/"
+BAIDU_REALTIME_URL = "https://top.baidu.com/api/board?platform=pc&tab=realtime"
+TOUTIAO_REALTIME_URL = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"
+BILIBILI_REALTIME_URL = "https://s.search.bilibili.com/main/hotword"
 FALLBACK_WEIBO_SOURCE = "微博实时热搜接口（降级）"
 FALLBACK_DOUYIN_SOURCE = "抖音实时热搜接口（降级）"
+FALLBACK_BAIDU_SOURCE = "百度实时热搜接口（降级）"
+FALLBACK_TOUTIAO_SOURCE = "头条实时热搜接口（降级）"
+FALLBACK_BILIBILI_SOURCE = "B站实时热搜接口（降级）"
 DOUYIN_LABEL_MAP = {1: "新", 2: "热", 3: "热", 4: "爆", 5: "暖"}
-WEIBO_COLOR = "E94B5F"
-DOUYIN_COLOR = "00B8A9"
+TOUTIAO_LABEL_MAP = {"hot": "热", "new": "新", "boom": "爆", "warm": "暖", "fei": "沸"}
+PLATFORM_ORDER = ["微博", "抖音", "百度", "头条", "B站"]
+PLATFORM_META = {
+    "微博": {"source": "微", "color": "red", "hex": "#ff4d6d", "mpl": "#E94B5F"},
+    "抖音": {"source": "抖", "color": "teal", "hex": "#00e5ff", "mpl": "#00B8A9"},
+    "百度": {"source": "百", "color": "blue", "hex": "#4f9dff", "mpl": "#2F7BFF"},
+    "头条": {"source": "头", "color": "orange", "hex": "#ff9f43", "mpl": "#FF6B35"},
+    "B站": {"source": "B", "color": "pink", "hex": "#ff7ab8", "mpl": "#FB7299"},
+}
+SOURCE_TO_PLATFORM = {meta["source"]: name for name, meta in PLATFORM_META.items()}
+PLATFORM_HEX = {name: meta["mpl"] for name, meta in PLATFORM_META.items()}
+WEIBO_COLOR = PLATFORM_HEX["微博"].lstrip("#")
+DOUYIN_COLOR = PLATFORM_HEX["抖音"].lstrip("#")
 INK = "18212B"
 MUTED = "67727E"
 PAPER = "#F6F4EF"
@@ -83,6 +100,17 @@ STOPWORDS = set(
 
 
 USAGE = "用法: python generate_deliverables.py [YYYY-MM-DD]"
+
+
+def platform_for_source(source):
+    return SOURCE_TO_PLATFORM.get(str(source or "").strip())
+
+
+def ordered_platforms(names):
+    present = {str(name) for name in names if str(name)}
+    ordered = [name for name in PLATFORM_ORDER if name in present]
+    ordered.extend(sorted(name for name in present if name not in PLATFORM_ORDER))
+    return ordered
 
 
 def get_run_date():
@@ -140,9 +168,9 @@ def normalize_monitor_rows(rows, date_str):
         ts = clean_time(row.get("time", ""))
         source = row.get("source")
         title = str(row.get("title", "")).strip()
-        if not title or not ts.startswith(date_str) or source not in {"微", "抖"}:
+        platform = platform_for_source(source)
+        if not title or not ts.startswith(date_str) or not platform:
             continue
-        platform = "微博" if source == "微" else "抖音"
         label = str(row.get("label") or "").strip() or "无"
         normalized.append(
             {
@@ -326,7 +354,7 @@ def fetch_monitor_rows(date_str, raw_dir, http_get=None):
         page_rows = parse_monitor_page_html(html)
         if not page_rows:
             break
-        same_day_rows = [row for row in page_rows if clean_time(row["time"]).startswith(date_str) and row["source"] in {"微", "抖"}]
+        same_day_rows = [row for row in page_rows if clean_time(row["time"]).startswith(date_str) and platform_for_source(row.get("source"))]
         rows.extend(same_day_rows)
         dates = [clean_time(row["time"])[:10] for row in page_rows if clean_time(row["time"])]
         if dates and max(dates) < date_str:
@@ -340,7 +368,7 @@ def fetch_monitor_rows(date_str, raw_dir, http_get=None):
         logger.info("已抓取 %s 第 %s 页，累计 %s 条", date_str, page, len(rows))
         page += 1
     if not rows:
-        raise ValueError(f"{date_str} 无可用微博/抖音实时数据")
+        raise ValueError(f"{date_str} 无可用实时热搜数据")
     snapshot_path = raw_dir / "monitor_rows.json"
     snapshot_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     return rows
@@ -423,15 +451,143 @@ def fetch_douyin_realtime(date_str, raw_dir, http_get=None, now=None, write_snap
     return rows
 
 
+def fetch_baidu_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    http_get = get_http_get(http_get)
+    response = http_get_with_retry(http_get, BAIDU_REALTIME_URL, headers=REQUEST_HEADERS)
+    payload = response.json()
+    if write_snapshot:
+        (raw_dir / "fallback_baidu.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ts = format_beijing_time(now)
+    cards = (payload.get("data") or {}).get("cards") or []
+    items = []
+    if cards:
+        content = cards[0].get("content") or []
+        if content and isinstance(content[0], dict) and "content" in content[0]:
+            items = content[0].get("content") or []
+        else:
+            items = content
+    rows = []
+    for idx, item in enumerate(items):
+        word = str(item.get("word") or item.get("query") or "").strip()
+        if not word:
+            continue
+        raw_score = item.get("hotScore")
+        try:
+            heat = int(float(raw_score)) if raw_score not in (None, "") else 0
+        except (TypeError, ValueError):
+            heat = 0
+        raw_index = item.get("index")
+        rank = int(raw_index) + 1 if isinstance(raw_index, int) else idx + 1
+        rows.append(
+            {
+                "source": "百",
+                "title": word,
+                "link": str(item.get("url") or item.get("appUrl") or f"https://www.baidu.com/s?wd={quote(word, safe='')}"),
+                "time": f"时间：{ts}",
+                "label": str(item.get("newHotName") or "").strip(),
+                "origin": FALLBACK_BAIDU_SOURCE,
+                "heat": heat,
+                "rank": rank,
+            }
+        )
+    return rows
+
+
+def fetch_toutiao_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    http_get = get_http_get(http_get)
+    response = http_get_with_retry(http_get, TOUTIAO_REALTIME_URL, headers=REQUEST_HEADERS)
+    payload = response.json()
+    if write_snapshot:
+        (raw_dir / "fallback_toutiao.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ts = format_beijing_time(now)
+    rows = []
+    for idx, item in enumerate(payload.get("data") or []):
+        title = str(item.get("Title") or "").strip()
+        if not title:
+            continue
+        label_raw = str(item.get("Label") or "").strip()
+        label = TOUTIAO_LABEL_MAP.get(label_raw.lower(), "" if label_raw.lower() in {"", "none"} else label_raw)
+        try:
+            heat = int(float(item.get("HotValue") or 0))
+        except (TypeError, ValueError):
+            heat = 0
+        rows.append(
+            {
+                "source": "头",
+                "title": title,
+                "link": str(item.get("Url") or f"https://www.toutiao.com/search/?keyword={quote(title, safe='')}"),
+                "time": f"时间：{ts}",
+                "label": label,
+                "origin": FALLBACK_TOUTIAO_SOURCE,
+                "heat": heat,
+                "rank": idx + 1,
+            }
+        )
+    return rows
+
+
+def fetch_bilibili_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    http_get = get_http_get(http_get)
+    response = http_get_with_retry(http_get, BILIBILI_REALTIME_URL, headers=REQUEST_HEADERS)
+    payload = response.json()
+    if write_snapshot:
+        (raw_dir / "fallback_bilibili.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    ts = format_beijing_time(now)
+    rows = []
+    for idx, item in enumerate(payload.get("list") or []):
+        word = str(item.get("keyword") or item.get("show_name") or "").strip()
+        if not word:
+            continue
+        try:
+            heat = int(float(item.get("heat_score") or 0))
+        except (TypeError, ValueError):
+            heat = 0
+        raw_pos = item.get("pos")
+        rank = int(raw_pos) if isinstance(raw_pos, int) and raw_pos else idx + 1
+        rows.append(
+            {
+                "source": "B",
+                "title": word,
+                "link": f"https://search.bilibili.com/all?keyword={quote(word, safe='')}",
+                "time": f"时间：{ts}",
+                "label": "",
+                "origin": FALLBACK_BILIBILI_SOURCE,
+                "heat": heat,
+                "rank": rank,
+            }
+        )
+    return rows
+
+
+REALTIME_FETCHERS = (
+    ("微博", fetch_weibo_realtime),
+    ("抖音", fetch_douyin_realtime),
+    ("百度", fetch_baidu_realtime),
+    ("头条", fetch_toutiao_realtime),
+    ("B站", fetch_bilibili_realtime),
+)
+
+
+def fetch_all_realtime(date_str, raw_dir, http_get=None, now=None, write_snapshot=True):
+    rows = []
+    errors = []
+    for name, fetcher in REALTIME_FETCHERS:
+        try:
+            rows.extend(fetcher(date_str, raw_dir, http_get=http_get, now=now, write_snapshot=write_snapshot))
+        except Exception as exc:
+            errors.append(f"{name}实时接口失败：{exc}")
+    return rows, "；".join(errors)
+
+
 def fetch_realtime_fallbacks(date_str, raw_dir, http_get=None, now=None):
     now = now or datetime.now(BEIJING_TZ)
     if date_str != now.astimezone(BEIJING_TZ).strftime("%Y-%m-%d"):
         raise ValueError("降级实时接口仅适用于当天数据")
-    weibo_rows = fetch_weibo_realtime(date_str, raw_dir, http_get=http_get, now=now)
-    douyin_rows = fetch_douyin_realtime(date_str, raw_dir, http_get=http_get, now=now)
-    if not weibo_rows or not douyin_rows:
-        raise ValueError("降级实时接口未返回完整的微博/抖音数据")
-    rows = weibo_rows + douyin_rows
+    rows, errors = fetch_all_realtime(date_str, raw_dir, http_get=http_get, now=now, write_snapshot=True)
+    platforms = {platform_for_source(row.get("source")) for row in rows}
+    platforms.discard(None)
+    if len(platforms) < 2:
+        raise ValueError(f"降级实时接口未返回足够的平台数据（{errors or '无数据'}）")
     (raw_dir / "fallback_rows.json").write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
     return rows
 
@@ -518,11 +674,13 @@ def make_charts(df, output_dir):
     setup_fonts()
     chart_dir = output_dir / "charts"
     chart_dir.mkdir(parents=True, exist_ok=True)
+    platforms = ordered_platforms(df["平台"].unique())
+    colors = [PLATFORM_HEX.get(platform, "#" + INK) for platform in platforms]
 
-    counts = df["平台"].value_counts().reindex(["微博", "抖音"], fill_value=0)
+    counts = df["平台"].value_counts().reindex(platforms, fill_value=0)
     fig, ax = plt.subplots(figsize=(8, 4.5), facecolor=PAPER)
     ax.set_facecolor(PAPER)
-    bars = ax.bar(counts.index, counts.values, color=["#" + WEIBO_COLOR, "#" + DOUYIN_COLOR], width=0.55)
+    bars = ax.bar(counts.index, counts.values, color=colors, width=0.55)
     ax.bar_label(bars, fontsize=14, padding=5, color="#" + INK)
     ax.set_title("全天去重热搜数量", loc="left", fontsize=18, fontweight="bold")
     ax.spines[["top", "right", "left"]].set_visible(False)
@@ -538,9 +696,17 @@ def make_charts(df, output_dir):
     )
     fig, ax = plt.subplots(figsize=(11, 4.8), facecolor=PAPER)
     ax.set_facecolor(PAPER)
-    for platform, color in [("微博", WEIBO_COLOR), ("抖音", DOUYIN_COLOR)]:
+    for platform in platforms:
         if platform in hourly:
-            ax.plot(hourly.index, hourly[platform], marker="o", linewidth=2.5, markersize=4, label=platform, color="#" + color)
+            ax.plot(
+                hourly.index,
+                hourly[platform],
+                marker="o",
+                linewidth=2.5,
+                markersize=4,
+                label=platform,
+                color=PLATFORM_HEX.get(platform, "#" + INK),
+            )
     ax.set_title("新热搜被记录的小时分布", loc="left", fontsize=18, fontweight="bold")
     ax.set_xticks(range(0, 24, 2))
     ax.spines[["top", "right"]].set_visible(False)
@@ -550,12 +716,12 @@ def make_charts(df, output_dir):
     fig.savefig(chart_dir / "hourly_trend.png", dpi=180, bbox_inches="tight", facecolor=PAPER)
     plt.close(fig)
 
-    cats = pd.crosstab(df["主题分类"], df["平台"]).reindex(columns=["微博", "抖音"], fill_value=0)
+    cats = pd.crosstab(df["主题分类"], df["平台"]).reindex(columns=platforms, fill_value=0)
     if not cats.empty:
-        cats = cats.sort_values(["微博", "抖音"], ascending=False)
+        cats = cats.assign(_total=cats.sum(axis=1)).sort_values("_total", ascending=False).drop(columns="_total")
     fig, ax = plt.subplots(figsize=(10, 5.8), facecolor=PAPER)
     ax.set_facecolor(PAPER)
-    cats.plot.barh(ax=ax, color=["#" + WEIBO_COLOR, "#" + DOUYIN_COLOR], width=0.75)
+    cats.plot.barh(ax=ax, color=colors, width=0.75)
     ax.set_title("主题分类分布", loc="left", fontsize=18, fontweight="bold")
     ax.set_xlabel("话题数")
     ax.set_ylabel("")
@@ -612,27 +778,27 @@ def style_excel(path, tables):
     ws = wb["平台汇总"]
     doughnut = DoughnutChart()
     doughnut.title = "平台话题数量占比"
-    doughnut.add_data(Reference(ws, min_col=2, min_row=1, max_row=3), titles_from_data=True)
-    doughnut.set_categories(Reference(ws, min_col=1, min_row=2, max_row=3))
+    doughnut.add_data(Reference(ws, min_col=2, min_row=1, max_row=ws.max_row), titles_from_data=True)
+    doughnut.set_categories(Reference(ws, min_col=1, min_row=2, max_row=ws.max_row))
     doughnut.height, doughnut.width = 7, 10
-    ws.add_chart(doughnut, "F2")
+    ws.add_chart(doughnut, f"{get_column_letter(ws.max_column + 1)}2")
 
     ws = wb["小时分布"]
     line = LineChart()
     line.title = "小时分布"
-    line.add_data(Reference(ws, min_col=2, max_col=3, min_row=1, max_row=25), titles_from_data=True)
+    line.add_data(Reference(ws, min_col=2, max_col=ws.max_column, min_row=1, max_row=25), titles_from_data=True)
     line.set_categories(Reference(ws, min_col=1, min_row=2, max_row=25))
     line.height, line.width = 8, 16
-    ws.add_chart(line, "E2")
+    ws.add_chart(line, f"{get_column_letter(ws.max_column + 1)}2")
 
     ws = wb["主题分析"]
     bar = BarChart()
     bar.type = "bar"
     bar.title = "主题分类"
-    bar.add_data(Reference(ws, min_col=2, max_col=3, min_row=1, max_row=ws.max_row), titles_from_data=True)
+    bar.add_data(Reference(ws, min_col=2, max_col=ws.max_column, min_row=1, max_row=ws.max_row), titles_from_data=True)
     bar.set_categories(Reference(ws, min_col=1, min_row=2, max_row=ws.max_row))
     bar.height, bar.width = 9, 15
-    ws.add_chart(bar, "E2")
+    ws.add_chart(bar, f"{get_column_letter(ws.max_column + 1)}2")
     wb.save(path)
 
 
@@ -641,7 +807,7 @@ def build_sources_table(date_str, archive_available, sources=None):
     rows = [
         ["统计日期", date_str, "北京时间（Asia/Shanghai）"],
         ["统计口径", "全天去重", "当天公开历史源出现过至少一次的唯一标题"],
-        ["主数据源", MONITOR_URL, "公开页面声明每2分钟同步；本次抽取微博与抖音"],
+        ["主数据源", MONITOR_URL, "公开页面声明每2分钟同步；本次抽取监测页出现的全部热搜平台"],
         ["微博补充源", ARCHIVE_REPO_URL_TEMPLATE.format(date=date_str), archive_note],
     ]
     if sources:
@@ -653,16 +819,17 @@ def build_sources_table(date_str, archive_available, sources=None):
 
 
 def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_available, sources=None):
-    path = output_dir / f"{date_str}_微博抖音热搜全天汇总.xlsx"
+    path = output_dir / f"{date_str}_全网热搜全天汇总.xlsx"
+    platforms = ordered_platforms(df["平台"].unique())
     summary = (
         df.groupby("平台")
         .agg(全天去重话题数=("标题", "count"), 有标签话题数=("标签", lambda x: (x != "无").sum()), 最早记录=("记录时间", "min"), 最晚记录=("记录时间", "max"))
         .reset_index()
     )
     summary["占比"] = summary["全天去重话题数"] / summary["全天去重话题数"].sum()
-    hourly_out = hourly.reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
-    cats_out = cats.reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
-    tags = pd.crosstab(df["标签"], df["平台"]).reindex(columns=["微博", "抖音"], fill_value=0).reset_index()
+    hourly_out = hourly.reindex(columns=platforms, fill_value=0).reset_index()
+    cats_out = cats.reindex(columns=platforms, fill_value=0).reset_index()
+    tags = pd.crosstab(df["标签"], df["平台"]).reindex(columns=platforms, fill_value=0).reset_index()
     source_table = build_sources_table(date_str, archive_available, sources)
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         df.to_excel(writer, sheet_name="全天去重榜单", index=False)
@@ -674,10 +841,10 @@ def make_excel(df, archive, hourly, cats, output_dir, date_str, archive_availabl
         source_table.to_excel(writer, sheet_name="来源说明", index=False)
     tables = {
         "全天去重榜单": f"A1:{get_column_letter(len(df.columns))}{len(df)+1}",
-        "平台汇总": f"A1:E{len(summary)+1}",
-        "主题分析": f"A1:C{len(cats_out)+1}",
-        "标签分析": f"A1:C{len(tags)+1}",
-        "微博补充数据": f"A1:E{len(archive)+1}",
+        "平台汇总": f"A1:{get_column_letter(len(summary.columns))}{len(summary)+1}",
+        "主题分析": f"A1:{get_column_letter(len(cats_out.columns))}{len(cats_out)+1}",
+        "标签分析": f"A1:{get_column_letter(len(tags.columns))}{len(tags)+1}",
+        "微博补充数据": f"A1:{get_column_letter(len(archive.columns))}{len(archive)+1}",
         "来源说明": f"A1:C{len(source_table)+1}",
     }
     style_excel(path, tables)
@@ -719,14 +886,15 @@ def add_kpi_table(doc, items):
     return table
 
 
-def build_word_notes(date_str, archive_count, sources=None):
+def build_word_notes(date_str, archive_count, sources=None, platforms=None):
     archive_line = (
         f"微博补充源为小时级历史归档，本次匹配到 {archive_count} 条去重话题并补充热度/分类信息。"
         if archive_count
         else "微博补充源本次未获取到可用数据，因此报告中的微博热度和补充分类字段可能为空。"
     )
+    platform_text = "、".join(platforms or [])
     notes = [
-        f"主数据源为公开全网热搜监测页；页面声明每 2 分钟同步微博、百度、抖音。本报告仅抽取 {date_str} 的微博和抖音。",
+        f"主数据源为公开全网热搜监测页；本报告抽取 {date_str} 的多平台公开监测数据" + (f"（{platform_text}）。" if platform_text else "。"),
         "全天去重指当天公开历史源中出现过至少一次的唯一标题，不代表平台官方完整日志。",
         "主数据源呈现的是新记录流，不提供所有话题的持续在榜时长和实时名次。",
         archive_line,
@@ -738,7 +906,9 @@ def build_word_notes(date_str, archive_count, sources=None):
 
 
 def make_word(df, archive, output_dir, date_str, sources=None):
-    path = output_dir / f"{date_str}_微博抖音热搜分析报告.docx"
+    path = output_dir / f"{date_str}_全网热搜分析报告.docx"
+    platforms = ordered_platforms(df["平台"].unique())
+    platform_counts = {platform: int((df["平台"] == platform).sum()) for platform in platforms}
     doc = Document()
     section = doc.sections[0]
     section.top_margin = Cm(1.8)
@@ -748,20 +918,23 @@ def make_word(df, archive, output_dir, date_str, sources=None):
     set_doc_fonts(doc)
 
     title = doc.add_paragraph(style="Title")
-    title.add_run("微博 × 抖音\n热搜观察日报")
-    sub = doc.add_paragraph(f"{date_str}｜全天去重汇总｜公开历史数据源")
+    title.add_run("全网热搜\n观察日报")
+    sub = doc.add_paragraph(f"{date_str}｜全天去重汇总｜多平台公开历史数据源")
     sub.runs[0].font.color.rgb = RGBColor.from_string(MUTED)
     sub.runs[0].font.size = Pt(11)
 
-    weibo_count = int((df["平台"] == "微博").sum())
-    douyin_count = int((df["平台"] == "抖音").sum())
-    add_kpi_table(doc, [(len(df), "双平台去重总数", INK), (weibo_count, "微博去重话题", WEIBO_COLOR), (douyin_count, "抖音去重话题", DOUYIN_COLOR)])
+    kpi_items = [(len(df), "多平台去重总数", INK)]
+    for platform in platforms:
+        color = PLATFORM_HEX.get(platform, "#" + INK).lstrip("#")
+        kpi_items.append((platform_counts[platform], f"{platform}去重话题", color))
+    add_kpi_table(doc, kpi_items)
 
     doc.add_heading("执行摘要", level=1)
     peak = df.groupby(["小时", "平台"]).size().reset_index(name="数量").sort_values("数量", ascending=False).iloc[0]
     top_cat = df["主题分类"].value_counts().idxmax()
+    counts_text = "、".join(f"{platform} {platform_counts[platform]} 条" for platform in platforms)
     doc.add_paragraph(
-        f"公开历史监测数据共识别 {len(df)} 条双平台全天去重热搜，其中微博 {weibo_count} 条、抖音 {douyin_count} 条。"
+        f"公开历史监测数据共识别 {len(df)} 条多平台全天去重热搜，其中{counts_text}。"
         f"新话题记录最密集的单个平台小时为 {int(peak['小时']):02d}:00，出现 {int(peak['数量'])} 条；"
         f"规则分类中数量最多的是“{top_cat}”。微博小时级补充归档另提供 {len(archive)} 条去重话题，用于交叉验证与热度补充。"
     )
@@ -775,7 +948,7 @@ def make_word(df, archive, output_dir, date_str, sources=None):
     doc.add_picture(str(output_dir / "charts" / "wordcloud.png"), width=Inches(6.7))
 
     doc.add_heading("代表性热点", level=1)
-    for platform in ["微博", "抖音"]:
+    for platform in platforms:
         doc.add_heading(platform, level=2)
         subset = df[df["平台"] == platform].copy()
         if platform == "微博":
@@ -789,7 +962,7 @@ def make_word(df, archive, output_dir, date_str, sources=None):
             p.runs[-1].font.color.rgb = RGBColor.from_string(MUTED)
 
     doc.add_heading("数据口径与限制", level=1)
-    for note in build_word_notes(date_str, len(archive), sources=sources):
+    for note in build_word_notes(date_str, len(archive), sources=sources, platforms=platforms):
         doc.add_paragraph(note, style="List Bullet")
 
     new_section = doc.add_section()
@@ -836,13 +1009,39 @@ def build_html(date_str, payload):
 
 
 def make_html(df, archive, output_dir, date_str):
-    path = output_dir / f"{date_str}_微博抖音热搜可视化大屏.html"
+    path = output_dir / f"{date_str}_全网热搜可视化大屏.html"
     records = df.astype(object).where(pd.notna(df), "").to_dict("records")
     keywords = keyword_counts(df, 35)
+    platforms = ordered_platforms(df["平台"].unique())
+    platform_stats = [
+        {
+            "name": platform,
+            "count": int((df["平台"] == platform).sum()),
+            "color": PLATFORM_META.get(platform, {}).get("hex", "#18212B"),
+        }
+        for platform in platforms
+    ]
+    tops = {}
+    for platform in platforms:
+        subset = df[df["平台"] == platform].copy()
+        if platform == "微博":
+            subset = subset.sort_values(["最高热度", "记录时间"], ascending=[False, False])
+        else:
+            subset = subset.sort_values("记录时间", ascending=False)
+        subset = subset.head(10)
+        tops[platform] = subset.astype(object).where(pd.notna(subset), "").to_dict("records")
     top_weibo = archive.sort_values("最高热度", ascending=False).head(10).fillna("").to_dict("records")
-    top_douyin_df = df[df["平台"] == "抖音"].sort_values("记录时间", ascending=False).head(10)
-    top_douyin = top_douyin_df.astype(object).where(pd.notna(top_douyin_df), "").to_dict("records")
-    payload = json_for_script({"records": records, "keywords": keywords, "topWeibo": top_weibo, "topDouyin": top_douyin})
+    top_douyin = tops.get("抖音", [])
+    payload = json_for_script(
+        {
+            "records": records,
+            "keywords": keywords,
+            "platforms": platform_stats,
+            "tops": tops,
+            "topWeibo": top_weibo,
+            "topDouyin": top_douyin,
+        }
+    )
     path.write_text(build_html(date_str, payload), encoding="utf-8")
     return path
 
@@ -867,8 +1066,9 @@ def write_source_note(output_dir, date_str, archive_available, sources=None):
 def validate(df, files, date_str):
     if df.empty:
         raise ValueError("生成结果为空")
-    if set(df["平台"]) != {"微博", "抖音"}:
-        raise ValueError(f"平台数据不完整：{sorted(set(df['平台']))}")
+    platforms = set(df["平台"])
+    if len(platforms) < 2:
+        raise ValueError(f"平台数据不完整：{sorted(platforms)}")
     if not df["记录时间"].astype(str).str.startswith(date_str).all():
         raise ValueError("存在不属于目标日期的记录")
     if df.duplicated(["平台", "标题"]).any():
@@ -981,7 +1181,7 @@ def _run_pipeline(root, date_str, fetch_monitor, fetch_archive):
             monitor_rows = fetch_monitor(date_str, raw_dir)
         monitor = normalize_monitor_rows(monitor_rows, date_str)
         if monitor.empty:
-            raise ValueError(f"{date_str} 无可用微博/抖音实时数据")
+            raise ValueError(f"{date_str} 无可用实时热搜数据")
 
         if fetch_archive is None:
             archive = fetch_weibo_archive(date_str, raw_dir)
@@ -1003,11 +1203,13 @@ def _run_pipeline(root, date_str, fetch_monitor, fetch_archive):
         note = write_source_note(work_output_dir, date_str, archive_available, sources=sources)
         validate(df, [excel, word, html], date_str)
 
+        platform_counts = {platform: int((df["平台"] == platform).sum()) for platform in ordered_platforms(df["平台"].unique())}
         summary = {
             "date": date_str,
             "rows": len(df),
-            "weibo": int((df["平台"] == "微博").sum()),
-            "douyin": int((df["平台"] == "抖音").sum()),
+            "weibo": platform_counts.get("微博", 0),
+            "douyin": platform_counts.get("抖音", 0),
+            "platforms": platform_counts,
             "archive_weibo": len(archive),
             "sources": sources,
             "generated_at": format_beijing_time(),
