@@ -105,7 +105,7 @@ python generate_deliverables.py 2026-06-17
 
 注意：补跑依赖公开数据源仍然保留那一天的记录。如果主数据源已经查不到该日期，脚本会报“无可用微博/抖音实时数据”，并且不会删除已有的同日成功结果。
 
-## 前后端分离启动（npm run dev）
+## 启动方式（前后端分离）
 
 架构说明：
 
@@ -114,19 +114,51 @@ python generate_deliverables.py 2026-06-17
 - 前端开发服务器自动把 `/api`、`/files` 代理到后端
 - 数据存储：SQLite，文件位置 `data/hotsearch.db`
 
+### 方式一：前后端分开启动（推荐，使用两个终端）
+
+**终端 1：启动后端（FastAPI，端口 8000）**
+
+```powershell
+cd "i:\CursorProject\Weibo+Douyin热点爬取分析可视化"
+npm run dev:backend
+```
+
+等价命令：`.venv\Scripts\python.exe -m backend.run`（带热重载）。
+如果不需要自动重载，也可以使用 `npm run start:backend`。
+
+**终端 2：启动前端（Vite + React，端口 5173）**
+
+```powershell
+cd "i:\CursorProject\Weibo+Douyin热点爬取分析可视化"
+npm run dev:frontend
+```
+
+等价命令：`npm run dev --workspace hotsearch-frontend`。
+
+- 建议**先启动后端，再启动前端**。如果先启动前端，启动初期访问 `/api` 会短暂出现 `ECONNREFUSED 8000`，后端就绪后刷新页面即可。
+- 如果希望前端自动等待后端健康检查通过后再启动，可使用：
+
+```powershell
+npm run dev:frontend:wait
+```
+
+- 两个终端都保持运行，浏览器访问 **http://127.0.0.1:5173/**。
+- 前后端可分别停止：停止后端后自动抓取立即停止；只停止前端不影响后端运行。
+- 后端进程未启动时不会执行任何自动抓取。
+
+### 方式二：一条命令同时启动
+
 在项目根目录执行：
 
 ```powershell
 npm run dev
 ```
 
-该命令通过 `concurrently` 同时启动后端与前端。打开 `http://127.0.0.1:5173/` 即可看到实时数据大屏。
+该命令通过 `concurrently` 同时启动后端与前端，适合本地快速预览。打开 `http://127.0.0.1:5173/` 即可看到实时数据大屏。
 
-也可以分别启动：
+### 构建前端
 
 ```powershell
-npm run dev:backend    # 只启动 FastAPI（8000）
-npm run dev:frontend   # 只启动 Vite + React（5173）
 npm run build          # 构建前端生产包到 frontend/dist
 ```
 
